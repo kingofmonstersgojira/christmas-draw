@@ -1,0 +1,945 @@
+const main = document.querySelector("#main");
+const statusLine = document.querySelector("#status-line");
+const TOKEN_KEY = "santa-token";
+const groupMatch = location.pathname.match(/^\/g\/([a-zA-Z0-9]+)\/?$/);
+
+const state = {
+  mode: groupMatch ? "family" : "host",
+  slug: groupMatch ? groupMatch[1].toLowerCase() : "",
+  view: "wish",
+  me: null,
+  published: false,
+  playerCount: 0,
+  voteCount: 0,
+  themeFinalized: false,
+  registrationClosed: false,
+  leaders: [],
+  event: { groupName: "Secret Santa", budgetMin: 12, budgetMax: 15, currency: "$", location: "", time: "", partyTheme: "", welcome: "" },
+  desk: null,
+  hostStep: "home",
+  pending: null,
+  authMode: "new",
+  notice: "",
+};
+
+function adminKey(slug = state.slug) {
+  return `santa-admin:${slug}`;
+}
+
+function familyLink(slug = state.slug) {
+  return `${location.origin}/g/${slug}`;
+}
+
+function formatBudget(min = state.event.budgetMin, max = state.event.budgetMax, currency = state.event.currency || "$") {
+  if (currency.length === 1) return `${currency}${min}–${currency}${max}`;
+  return `${min}–${max} ${currency}`;
+}
+
+function token() {
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body) headers["Content-Type"] = "application/json";
+  if (state.slug) headers["X-Group"] = state.slug;
+  if (options.auth && token()) headers.Authorization = `Bearer ${token()}`;
+  if (options.organizer) headers["X-Organizer-Code"] = sessionStorage.getItem(adminKey()) || "";
+  const response = await fetch(path, { ...options, headers });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  Object.entries(attrs).forEach(([key, value]) => {
+    if (value == null) return;
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2).toLowerCase(), value);
+    else node.setAttribute(key, value);
+  });
+  children.flat().forEach((child) => {
+    if (child == null || child === false) return;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  });
+  return node;
+}
+
+function field(label, input) {
+  return el("label", {}, [label, input]);
+}
+
+function alertBox(message) {
+  if (!message) return null;
+  const ok = /saved|on the board|on the wall|on the list|ready|Published|final/i.test(message);
+  return el("p", { class: ok ? "note-ok" : "alert", role: ok ? "status" : "alert" }, [message]);
+}
+
+function setView(view) {
+  state.view = view;
+  state.notice = "";
+  state.confirmPublish = false;
+  document.querySelectorAll(".tabs [data-view]").forEach((button) => {
+    if (button.dataset.view === view) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  render();
+}
+
+function moneyRange() {
+  return formatBudget();
+}
+
+function paintStatus() {
+  const event = state.event;
+  document.querySelector(".mast h1").textContent = event.groupName || "Secret Santa";
+  document.querySelector(".lede").textContent = event.welcome || `Little Gifts, Big Laughs. Budget ${moneyRange()}`;
+  const kicker = statusLine.querySelector(".gate-kicker");
+  const count = statusLine.querySelector(".gate-count");
+  const detail = statusLine.querySelector(".gate-detail");
+  const people = state.playerCount === 1 ? "1 person has joined" : `${state.playerCount} people have joined`;
+  const names = state.leaders.map((leader) => leader.label);
+  if (state.published) {
+    kicker.textContent = "Names are out";
+    count.textContent = "Log in for your match";
+    detail.textContent = names.length ? `The gift theme is ${names.join(" and ")}.` : "Open the Match tab after you log in.";
+  } else if (state.themeFinalized) {
+    kicker.textContent = "Vote is closed";
+    count.textContent = names.join(" and ") || "The theme is in";
+    detail.textContent = "Come back and write the gift you want.";
+  } else {
+    kicker.textContent = "Vote is open";
+    count.textContent = people;
+    detail.textContent = names.length
+      ? `${state.voteCount} of ${state.playerCount} have voted. Leaning toward ${names.join(" and ")}.`
+      : "Join, vote for a gift theme, then write your wish after the vote closes.";
+  }
+}
+
+async function refreshStatus() {
+  const data = await api("/api/state");
+  state.published = data.published;
+  state.playerCount = data.playerCount;
+  state.voteCount = data.voteCount;
+  state.themeFinalized = data.themeFinalized;
+  state.registrationClosed = data.registrationClosed;
+  state.leaders = data.leaders;
+  if (data.event) state.event = data.event;
+  paintStatus();
+}
+
+function admissionTicket() {
+  if (!state.me) return null;
+  const event = state.event;
+  return el("article", { class: "ticket" }, [
+    el("div", { class: "ticket-stub" }, [
+      el("p", { class: "ticket-admit" }, ["ADMIT ONE"]),
+      el("p", { class: "ticket-person" }, [state.me.realName]),
+    ]),
+    el("div", { class: "ticket-body" }, [
+      el("p", { class: "ticket-kicker" }, ["Party ticket"]),
+      el("p", { class: "ticket-title" }, [event.groupName || "Secret Santa"]),
+      el("p", {}, [event.time || "Time still to come"]),
+      el("p", {}, [event.location || "The organiser will add the place"]),
+      event.partyTheme ? el("p", {}, [`Party theme: ${event.partyTheme}`]) : null,
+      el("p", {}, [`Gifts ${moneyRange()}`]),
+    ]),
+  ]);
+}
+
+async function loadMe() {
+  if (!token()) {
+    state.me = null;
+    return;
+  }
+  try {
+    const data = await api("/api/me", { auth: true });
+    state.me = data.user;
+    state.published = data.published;
+  } catch {
+    localStorage.removeItem(TOKEN_KEY);
+    state.me = null;
+  }
+}
+
+function wishFields(values = {}, locked = false) {
+  return [
+    field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", value: values.realName || "", disabled: locked ? "true" : null })),
+    field("The gift I want", el("textarea", { name: "wishText", maxlength: "280", required: "true", placeholder: "Example: A pair of red fluffy socks, size M, nothing scratchy.", disabled: locked ? "true" : null }, [values.wishText || ""])),
+    field("A funny note for your Santa", el("textarea", { name: "message", maxlength: "280", required: "true", placeholder: "Example: If you buy me socks again, I will know it was you.", disabled: locked ? "true" : null }, [values.message || ""])),
+  ];
+}
+
+function renderWish() {
+  if (!state.me) {
+    const isNew = state.authMode === "new";
+    const form = el("form", { class: "stack" }, [
+      el("div", { class: "switch" }, [
+        el("button", { type: "button", class: "ghost", "aria-pressed": isNew ? "true" : "false", onClick: () => { state.authMode = "new"; render(); } }, ["I'm new"]),
+        el("button", { type: "button", class: "ghost", "aria-pressed": isNew ? "false" : "true", onClick: () => { state.authMode = "back"; render(); } }, ["Welcome back"]),
+      ]),
+      alertBox(state.notice),
+      field("Username", el("input", { name: "username", autocomplete: "username", maxlength: "20", required: "true" })),
+      field("4-digit PIN", el("input", { name: "pin", inputmode: "numeric", autocomplete: "current-password", minlength: "4", maxlength: "4", required: "true" })),
+      isNew ? field("Repeat PIN", el("input", { name: "pinAgain", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true" })) : null,
+      isNew ? field("Real name", el("input", { name: "realName", maxlength: "40", required: "true" })) : null,
+      el("button", { class: "primary", type: "submit" }, [isNew ? "Join the family" : "Log in"]),
+    ]);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      state.notice = "";
+      const body = {
+        username: form.username.value,
+        pin: form.pin.value,
+        ...(isNew ? { realName: form.realName.value } : {}),
+      };
+      if (isNew && form.pin.value !== form.pinAgain.value) {
+        state.notice = "The two PINs need to match.";
+        render();
+        return;
+      }
+      try {
+        const data = await api(isNew ? "/api/register" : "/api/login", {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        localStorage.setItem(TOKEN_KEY, data.token);
+        state.me = data.user;
+        state.published = data.published;
+        await refreshStatus();
+        render();
+      } catch (error) {
+        state.notice = error.message;
+        render();
+      }
+    });
+    return el("section", { class: "card" }, [
+      el("p", { class: "seal" }, [`Gift budget ${moneyRange()}`]),
+      el("h2", {}, [isNew ? "Put your name in the hat" : "Come back in"]),
+      el("p", { class: "hint" }, [isNew
+        ? "Join with a username and PIN. Then vote for the gift theme. When the vote closes, come back here and write the gift you want."
+        : "Use the same username and PIN. Your gift is written after the theme vote closes."]),
+      form,
+    ]);
+  }
+
+  const locked = state.published;
+  const wishesOpen = state.themeFinalized;
+  const fields = wishesOpen
+    ? wishFields(state.me, locked)
+    : [field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", value: state.me.realName || "" }))];
+  const form = el("form", { class: "stack" }, [
+    alertBox(state.notice),
+    ...fields,
+    locked ? null : el("button", { class: "primary", type: "submit" }, [wishesOpen ? "Save my wish" : "Save my name"]),
+    wishesOpen ? null : el("button", { class: "ghost", type: "button", onClick: () => setView("theme") }, ["Go to the vote"]),
+    el("button", { class: "ghost", type: "button", onClick: logout }, ["Log out"]),
+  ]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = wishesOpen
+      ? { realName: form.realName.value, wishText: form.wishText.value, message: form.message.value }
+      : { realName: form.realName.value };
+    try {
+      const data = await api("/api/me", { method: "PATCH", auth: true, body: JSON.stringify(body) });
+      state.me = data.user;
+      state.notice = "Saved.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  return el("section", { class: "card" }, [
+    admissionTicket(),
+    el("p", { class: "seal" }, [`Gift budget ${moneyRange()}`]),
+    el("h2", {}, [wishesOpen ? "Your wish" : "You are in"]),
+    el("p", { class: "hello" }, [`Hello, ${state.me.realName}.`]),
+    el("p", { class: "hint" }, [locked
+      ? "The draw is published, so this wish stays as it is."
+      : wishesOpen
+        ? `The theme vote is closed. Describe the gift for your Santa. The organiser set the budget at ${moneyRange()}. Example: A pair of red fluffy socks, size M, nothing scratchy.`
+        : "The theme vote is still open. Write the gift you want after it closes."]),
+    form,
+  ]);
+}
+
+async function logout() {
+  try { await api("/api/logout", { method: "POST", auth: true }); } catch { /* already signed out */ }
+  localStorage.removeItem(TOKEN_KEY);
+  state.me = null;
+  state.notice = "";
+  setView("wish");
+}
+
+async function renderTheme() {
+  const data = await api("/api/themes", { auth: Boolean(token()) });
+  state.published = data.published;
+  state.themeFinalized = data.themeFinalized;
+  const leaders = data.leaders || [];
+  const bannerText = leaders.length
+    ? leaders.map((leader) => leader.label).join(" and ")
+    : "No votes yet";
+  const progress = `${data.totalVotes} of ${data.playerCount} have voted.`;
+  const detail = data.themeFinalized
+    ? `Final. ${leaders.length > 1 ? "It is a tie." : progress}`
+    : leaders.length
+      ? `${leaders.length > 1 ? "It is a tie so far. " : ""}${progress}`
+      : "Be the first to vote.";
+  const lockedVote = Boolean(data.myVote) || data.themeFinalized;
+  const choices = el("div", { class: "stack" }, data.choices.map((choice) => {
+    const input = el("input", { type: "radio", name: "theme", value: choice.key });
+    if (data.myVote === choice.key) input.checked = true;
+    if (lockedVote) input.disabled = true;
+    return el("label", { class: "choice" }, [
+      input,
+      el("span", {}, [choice.label]),
+      el("span", { class: "votes" }, [String(choice.votes)]),
+    ]);
+  }));
+  const listClosed = data.registrationClosed || data.themeFinalized;
+  const suggest = el("form", { class: "stack" }, [
+    field("Suggest another theme", el("input", { name: "label", maxlength: "30", placeholder: "Books, socks, mugs…", disabled: listClosed ? "true" : null })),
+    listClosed ? null : el("button", { class: "ghost", type: "submit" }, ["Add it to the vote"]),
+  ]);
+  suggest.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!token()) { state.notice = "Log in on the Wish tab before you suggest a theme."; render(); return; }
+    try {
+      const label = suggest.elements.namedItem("label").value;
+      await api("/api/themes/suggestions", { method: "POST", auth: true, body: JSON.stringify({ label }) });
+      state.notice = "That theme is on the list. You can only vote once, so pick it before you vote.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const vote = el("button", { class: "primary", type: "button", disabled: lockedVote ? "true" : null }, [data.myVote ? "Your vote is in" : "Cast my one vote"]);
+  vote.addEventListener("click", async () => {
+    const selected = choices.querySelector("input:checked");
+    if (!token()) { state.notice = "Log in on the Wish tab before you vote."; render(); return; }
+    if (!selected) { state.notice = "Pick a theme first."; render(); return; }
+    try {
+      await api("/api/themes/vote", { method: "POST", auth: true, body: JSON.stringify({ choiceKey: selected.value }) });
+      state.notice = "Vote saved. You can only vote once.";
+      await refreshStatus();
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  return el("section", { class: "card" }, [
+    el("h2", {}, ["Family theme"]),
+    el("div", { class: "banner" }, [el("strong", {}, [bannerText]), el("p", { class: "fine" }, [detail])]),
+    el("p", { class: "hint" }, [data.choices.length
+      ? `You can only vote once. When everyone who registered has voted, the theme is final. Then you go back and write the gift you want. The organiser set the budget at ${moneyRange()}.`
+      : "No themes yet. Suggest one below, then everyone can vote on it."]),
+    alertBox(state.notice),
+    data.choices.length ? choices : null,
+    data.choices.length ? vote : null,
+    suggest,
+  ]);
+}
+
+async function renderWall() {
+  const data = await api("/api/wall");
+  state.published = data.published;
+  const notes = data.notes.length
+    ? data.notes.map((note) => el("article", { class: "note" }, [
+      el("p", { class: "who" }, [
+        data.published && note.realName ? `${note.realName} ` : "",
+        el("span", { class: "username" }, [`@${note.username}`]),
+      ]),
+      el("p", { class: "message" }, [note.message]),
+    ]))
+    : [el("p", { class: "hint" }, ["The wall is quiet. Be the first to say what you are waiting for."])];
+  const form = el("form", { class: "stack" }, [
+    alertBox(state.notice),
+    field("What I am looking forward to", el("textarea", {
+      name: "lookahead",
+      maxlength: "280",
+      required: "true",
+      placeholder: "Example: The quiet hour after dinner, when the plates are stacked and we play one more game on the floor.",
+      disabled: data.published ? "true" : null,
+    }, [state.me?.lookahead || ""])),
+    data.published ? null : el("button", { class: "primary", type: "submit" }, [state.me?.lookahead ? "Update my note" : "Pin it on the wall"]),
+  ]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!token()) { state.notice = "Log in on the Wish tab before you write on the wall."; render(); return; }
+    try {
+      const saved = await api("/api/wall/mine", {
+        method: "PUT",
+        auth: true,
+        body: JSON.stringify({ lookahead: form.lookahead.value }),
+      });
+      state.me = saved.user;
+      state.notice = "Your note is on the wall.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  return el("section", { class: "card" }, [
+    el("h2", {}, ["Looking forward"]),
+    el("p", { class: "hint" }, [data.published
+      ? "Names are out beside the notes. This wall is the part of Christmas nobody has to wrap."
+      : "Write what you are looking forward to most. It can be heartwarming, a little clever, or the moment you wait for all year. Usernames show for now. Real names appear when the draw is published."]),
+    ...notes,
+    token() ? form : el("p", { class: "fine" }, ["Log in on the Wish tab to add yours."]),
+  ]);
+}
+
+async function renderMatch() {
+  if (!token()) {
+    return el("section", { class: "card" }, [
+      el("h2", {}, ["Your match"]),
+      el("p", { class: "hint" }, ["Log in on the Wish tab. Only you will see the person you are buying for."]),
+    ]);
+  }
+  const data = await api("/api/match", { auth: true });
+  if (!data.published || !data.match) {
+    return el("section", { class: "card" }, [
+      el("h2", {}, ["Your match"]),
+      el("p", { class: "hint" }, ["Names are still in the hat. This card fills in after the organizer publishes the draw."]),
+    ]);
+  }
+  const match = data.match;
+  return el("section", { class: "card" }, [
+    el("p", { class: "seal" }, ["Only you can see this"]),
+    el("h2", {}, ["You are buying for"]),
+    el("p", { class: "match-name" }, [match.realName]),
+    el("p", { class: "wish" }, [match.wishText]),
+    el("p", { class: "budget-line" }, [`The organiser set the gift budget at ${formatBudget(match.budgetMin, match.budgetMax, match.currency)}.`]),
+    el("p", { class: "message" }, [match.message]),
+  ]);
+}
+
+async function renderRequest() {
+  const board = await api("/api/ideas");
+  const cards = board.ideas.length
+    ? board.ideas.map((idea) => el("article", { class: "request" }, [
+      el("p", { class: "who" }, [`${idea.realName} · ${idea.kindLabel}`]),
+      el("p", { class: "why" }, [idea.note]),
+    ]))
+    : [el("p", { class: "hint" }, ["Nothing here yet. Start with a dish, a game, or a plan for the day."])];
+  const kind = el("select", { name: "kind", required: "true" }, [
+    el("option", { value: "food" }, ["Food"]),
+    el("option", { value: "game" }, ["A game"]),
+    el("option", { value: "plan" }, ["Something to do"]),
+  ]);
+  const form = el("form", { class: "stack" }, [
+    alertBox(state.notice),
+    field("What kind of idea", kind),
+    field("Your idea", el("textarea", { name: "note", maxlength: "280", required: "true", placeholder: "Example: Pineapple tarts, or one round of charades before dessert." })),
+    el("button", { class: "primary", type: "submit" }, ["Share it"]),
+  ]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!token()) { state.notice = "Log in on the Wish tab before you add an idea."; render(); return; }
+    try {
+      await api("/api/ideas", {
+        method: "POST",
+        auth: true,
+        body: JSON.stringify({ kind: form.kind.value, note: form.note.value }),
+      });
+      state.notice = "Your idea is on the board.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  return el("section", { class: "card" }, [
+    el("h2", {}, ["Special request"]),
+    el("p", { class: "hint" }, ["This is for the Christmas gathering, separate from the gifts. Write the food you hope shows up, a game to play, or anything you want the family to do together. Everyone can read it."]),
+    ...cards,
+    token() ? form : el("p", { class: "fine" }, ["Log in on the Wish tab to add an idea."]),
+  ]);
+}
+
+function gatheringBody(form) {
+  return {
+    groupName: form.groupName.value,
+    welcome: form.welcome.value,
+    currency: form.currency.value,
+    budgetMin: form.budgetMin.value,
+    budgetMax: form.budgetMax.value,
+    starterThemes: form.starterThemes.value,
+    location: form.location.value,
+    time: form.time.value,
+    partyTheme: form.partyTheme.value,
+  };
+}
+
+const THEME_SUGGESTIONS = [
+  "Article of clothing",
+  "A snack",
+  "A household product",
+  "A health related product",
+  "Books",
+  "Socks",
+  "Mugs",
+  "Toys",
+  "Stationery",
+  "A treat",
+];
+
+function themePicker(initial = "") {
+  const selected = String(initial).split("\n").map((line) => line.trim()).filter(Boolean);
+  let highlighted = 0;
+  const chips = el("div", { class: "chips" });
+  const input = el("input", {
+    name: "themeDraft",
+    autocomplete: "off",
+    maxlength: "30",
+    placeholder: "Type a theme, then press Enter",
+  });
+  const menu = el("div", { class: "suggest", role: "listbox" });
+  menu.hidden = true;
+  const hidden = el("input", { type: "hidden", name: "starterThemes" });
+  const entry = el("div", { class: "theme-entry" }, [input, menu]);
+
+  function sync() {
+    hidden.value = selected.join("\n");
+    chips.replaceChildren(...selected.map((label) => {
+      const remove = el("button", { type: "button", class: "chip-x", "aria-label": `Remove ${label}` }, ["×"]);
+      remove.addEventListener("click", () => {
+        const index = selected.findIndex((item) => item.toLowerCase() === label.toLowerCase());
+        if (index >= 0) selected.splice(index, 1);
+        sync();
+        paintMenu();
+      });
+      return el("span", { class: "chip" }, [label, remove]);
+    }));
+  }
+
+  function matches() {
+    const query = input.value.trim().toLowerCase();
+    if (!query) return [];
+    return THEME_SUGGESTIONS.filter((item) => {
+      const label = item.toLowerCase();
+      const words = label.split(/\s+/);
+      const hit = label.startsWith(query) || words.some((word) => word.startsWith(query));
+      return hit && !selected.some((chosen) => chosen.toLowerCase() === label);
+    });
+  }
+
+  function paintMenu() {
+    const items = matches();
+    if (!items.length) {
+      menu.hidden = true;
+      menu.replaceChildren();
+      highlighted = 0;
+      return;
+    }
+    if (highlighted >= items.length) highlighted = 0;
+    menu.hidden = false;
+    menu.replaceChildren(...items.map((label, index) => {
+      const button = el("button", {
+        type: "button",
+        class: "suggest-item",
+        role: "option",
+        "aria-selected": index === highlighted ? "true" : "false",
+      }, [label]);
+      button.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        add(label);
+      });
+      return button;
+    }));
+  }
+
+  function add(label) {
+    const text = String(label || "").trim().replace(/\s+/g, " ");
+    if (text.length < 2 || text.length > 30) return;
+    if (!selected.some((item) => item.toLowerCase() === text.toLowerCase())) selected.push(text);
+    input.value = "";
+    sync();
+    paintMenu();
+    input.focus();
+  }
+
+  input.addEventListener("input", () => {
+    highlighted = 0;
+    paintMenu();
+  });
+  input.addEventListener("keydown", (event) => {
+    const items = matches();
+    if (event.key === "ArrowDown" && items.length) {
+      event.preventDefault();
+      highlighted = (highlighted + 1) % items.length;
+      paintMenu();
+    } else if (event.key === "ArrowUp" && items.length) {
+      event.preventDefault();
+      highlighted = (highlighted - 1 + items.length) % items.length;
+      paintMenu();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (items.length) add(items[highlighted]);
+      else add(input.value);
+    } else if (event.key === "Escape") {
+      menu.hidden = true;
+    }
+  });
+  input.addEventListener("blur", () => {
+    menu.hidden = true;
+  });
+  sync();
+  return el("label", {}, [
+    "Gift themes",
+    el("span", { class: "fine" }, ["Type to see suggestions, then press Enter. Your own wording works too. Leave this empty if the group should invent the themes."]),
+    el("div", { class: "theme-picker" }, [chips, entry, hidden]),
+  ]);
+}
+
+function gatheringFields(values = {}) {
+  return [
+    field("Group name", el("input", { name: "groupName", maxlength: "40", required: "true", value: values.groupName || "", placeholder: "The Tan Christmas" })),
+    field("Welcome line", el("input", { name: "welcome", maxlength: "120", value: values.welcome || "", placeholder: "Little gifts, big laughs." })),
+    field("Currency", el("input", { name: "currency", maxlength: "8", required: "true", value: values.currency || "$", placeholder: "$ or USD" })),
+    field("Lowest gift amount", el("input", { name: "budgetMin", type: "number", step: "1", required: "true", value: values.budgetMin ?? "12" })),
+    field("Highest gift amount", el("input", { name: "budgetMax", type: "number", step: "1", required: "true", value: values.budgetMax ?? "15" })),
+    themePicker(values.starterThemes || ""),
+    field("Party location", el("input", { name: "location", maxlength: "120", value: values.location || "", placeholder: "Auntie's flat, Block 12" })),
+    field("Party time", el("input", { name: "time", maxlength: "80", value: values.time || "", placeholder: "Saturday 20 Dec, 6pm" })),
+    field("Party theme", el("input", { name: "partyTheme", maxlength: "80", value: values.partyTheme || "", placeholder: "Ugly sweaters" })),
+  ];
+}
+
+function rememberGathering(slug, adminCode) {
+  state.slug = slug;
+  sessionStorage.setItem(adminKey(slug), adminCode);
+  const saved = JSON.parse(localStorage.getItem("santa-hosted") || "[]");
+  const next = [{ slug, name: state.event.groupName || slug }, ...saved.filter((item) => item.slug !== slug)].slice(0, 8);
+  localStorage.setItem("santa-hosted", JSON.stringify(next));
+}
+
+function pendingGathering() {
+  if (state.pending?.setupToken) return state.pending;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem("santa-pending") || "null");
+    if (saved?.slug && saved?.setupToken) {
+      state.pending = saved;
+      return saved;
+    }
+  } catch { /* ignore a bad saved draft */ }
+  return null;
+}
+
+function homeCard(title, hint, label, onClick) {
+  const button = el("button", { class: "primary", type: "button" }, [label]);
+  button.addEventListener("click", onClick);
+  return el("section", { class: "card" }, [
+    el("h2", {}, [title]),
+    el("p", { class: "hint" }, [hint]),
+    button,
+  ]);
+}
+
+async function renderHost() {
+  const gate = document.querySelector(".gate");
+  if (gate) gate.hidden = true;
+  const ready = Boolean(state.slug && sessionStorage.getItem(adminKey()));
+  const pending = pendingGathering();
+  if (!ready && pending && state.hostStep === "home") state.hostStep = "created";
+  document.querySelector(".mast h1").textContent = ready
+    ? (state.desk?.event?.groupName || state.event.groupName || "Christmas Draw")
+    : "Christmas Draw";
+  document.querySelector(".lede").textContent = ready
+    ? "Send the family their link. This page stays with you."
+    : "A Secret Santa draw, and the invitation to the party.";
+
+  if (!ready) {
+    if (state.hostStep === "create") {
+      const back = el("button", { class: "ghost", type: "button" }, ["Back"]);
+      back.addEventListener("click", () => { state.hostStep = "home"; state.notice = ""; render(); });
+      const create = el("form", { class: "stack" }, [
+        alertBox(state.notice),
+        ...gatheringFields(),
+        el("button", { class: "primary", type: "submit" }, ["Create the group"]),
+      ]);
+      create.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          const data = await api("/api/host/groups", { method: "POST", body: JSON.stringify(gatheringBody(create)) });
+          state.pending = { slug: data.slug, setupToken: data.setupToken, groupName: data.event.groupName };
+          state.event = data.event;
+          sessionStorage.setItem("santa-pending", JSON.stringify(state.pending));
+          state.hostStep = "created";
+          state.notice = "";
+          render();
+        } catch (error) {
+          state.notice = error.message;
+          render();
+        }
+      });
+      return el("section", { class: "card" }, [
+        el("h2", {}, ["Create a Group"]),
+        el("p", { class: "hint" }, ["The group name becomes the title. The budget, gift themes, place, time, and party theme travel with the link."]),
+        create,
+        back,
+      ]);
+    }
+
+    if (state.hostStep === "created" && pending) {
+      const pinForm = el("form", { class: "stack" }, [
+        alertBox(state.notice),
+        field("Gathering code", el("input", { readonly: "true", value: pending.slug })),
+        field("Create a 4-digit admin PIN", el("input", { name: "pin", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true", autocomplete: "new-password" })),
+        field("Repeat the admin PIN", el("input", { name: "pinAgain", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true" })),
+        el("button", { class: "primary", type: "submit" }, ["Save and show the family link"]),
+      ]);
+      pinForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (pinForm.pin.value !== pinForm.pinAgain.value) {
+          state.notice = "The two PINs need to match.";
+          render();
+          return;
+        }
+        try {
+          await api("/api/host/pin", {
+            method: "POST",
+            body: JSON.stringify({ slug: pending.slug, setupToken: pending.setupToken, pin: pinForm.pin.value }),
+          });
+          state.event = { ...state.event, groupName: pending.groupName };
+          rememberGathering(pending.slug, pinForm.pin.value);
+          sessionStorage.removeItem("santa-pending");
+          state.pending = null;
+          state.hostStep = "home";
+          state.notice = "Ready. Send this link to the family.";
+          render();
+        } catch (error) {
+          state.notice = error.message;
+          render();
+        }
+      });
+      return el("section", { class: "card" }, [
+        el("p", { class: "created-kicker" }, ["Group created"]),
+        el("h2", {}, [pending.groupName || "Your group"]),
+        el("p", { class: "hint" }, ["Save two things before you send the invitation. The gathering code opens this group again. The admin PIN is how you run it."]),
+        pinForm,
+      ]);
+    }
+
+    const saved = JSON.parse(localStorage.getItem("santa-hosted") || "[]");
+    if (state.hostStep === "open") {
+      const back = el("button", { class: "ghost", type: "button" }, ["Back"]);
+      back.addEventListener("click", () => { state.hostStep = "home"; state.slug = ""; state.notice = ""; render(); });
+      const reopen = el("form", { class: "stack" }, [
+        alertBox(state.notice),
+        field("Gathering code", el("input", { name: "slug", maxlength: "12", required: "true", value: state.slug || "", placeholder: "abc123" })),
+        field("Admin PIN", el("input", { name: "code", required: "true", autocomplete: "off", placeholder: "4-digit PIN" })),
+        el("button", { class: "primary", type: "submit" }, ["Open this gathering"]),
+      ]);
+      reopen.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        state.slug = reopen.slug.value.trim().toLowerCase();
+        sessionStorage.setItem(adminKey(), reopen.code.value.trim());
+        try {
+          state.desk = await api("/api/organizer", { organizer: true });
+          state.event = state.desk.event;
+          state.notice = "";
+          state.hostStep = "home";
+          rememberGathering(state.slug, reopen.code.value.trim());
+          render();
+        } catch (error) {
+          sessionStorage.removeItem(adminKey());
+          state.notice = error.message;
+          render();
+        }
+      });
+      const recent = saved.map((item) => {
+        const button = el("button", { class: "ghost", type: "button" }, [item.name || item.slug]);
+        button.addEventListener("click", () => {
+          state.slug = item.slug;
+          state.notice = "";
+          render();
+        });
+        return button;
+      });
+      return el("section", { class: "card" }, [
+        el("h2", {}, ["Open an existing gathering"]),
+        el("p", { class: "hint" }, ["Use the gathering code and the 4-digit admin PIN you saved."]),
+        reopen,
+        recent.length ? el("div", { class: "stack" }, recent) : null,
+        back,
+      ]);
+    }
+
+    return el("div", { class: "stack" }, [
+      homeCard(
+        "Create a Group",
+        "Name the group, set the budget, themes, and the party. Then you get a link to send.",
+        "Create a Group",
+        () => { state.hostStep = "create"; state.notice = ""; render(); },
+      ),
+      homeCard(
+        "Open an existing gathering",
+        "Come back with the gathering code and the admin PIN you saved.",
+        "Open an existing gathering",
+        () => { state.hostStep = "open"; state.slug = ""; state.notice = ""; render(); },
+      ),
+    ]);
+  }
+
+  let desk = state.desk;
+  try {
+    desk = await api("/api/organizer", { organizer: true });
+    state.desk = desk;
+    state.event = desk.event;
+    if (gate) gate.hidden = false;
+  } catch (error) {
+    state.notice = error.message;
+    state.slug = "";
+    return renderHost();
+  }
+  paintStatus();
+  const link = el("input", { readonly: "true", value: familyLink(desk.slug) });
+  const pairings = desk.pairings.length
+    ? desk.pairings.map((pair) => el("p", { class: "pair" }, [`${pair.giver} buys for ${pair.receiver}${pair.wishText ? ` — ${pair.wishText}` : ""}`]))
+    : [el("p", { class: "hint" }, ["No shuffle yet. Shuffle after the vote is closed and every wish is written."])];
+  const players = el("p", { class: "fine" }, [
+    desk.players.length
+      ? `Joined: ${desk.players.map((player) => `${player.realName}${player.hasVoted ? "" : " (has not voted)"}${player.hasWish ? "" : " (no wish yet)"}`).join(", ")}.`
+      : "Nobody has joined yet.",
+  ]);
+  const closeRegistration = el("button", { class: "ghost", type: "button" }, ["Everyone has registered"]);
+  closeRegistration.addEventListener("click", async () => {
+    try {
+      const result = await api("/api/organizer/close-registration", { method: "POST", organizer: true });
+      state.notice = result.themeFinalized
+        ? "Registration is closed and the theme is final. The family can write their wishes."
+        : `Registration is closed. ${result.voteCount} of ${result.playerCount} have voted.`;
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const shuffle = el("button", { class: "primary", type: "button" }, ["Shuffle"]);
+  shuffle.addEventListener("click", async () => {
+    try {
+      await api("/api/organizer/shuffle", { method: "POST", organizer: true });
+      state.notice = "A private shuffle is ready. Publish when it looks right.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const eventForm = el("form", { class: "stack" }, [
+    ...gatheringFields({ ...desk.event, starterThemes: desk.starterThemes }),
+    el("button", { class: "primary", type: "submit" }, ["Save changes"]),
+  ]);
+  eventForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const saved = await api("/api/organizer/event", {
+        method: "PUT",
+        organizer: true,
+        body: JSON.stringify(gatheringBody(eventForm)),
+      });
+      state.event = saved.event;
+      state.notice = "Saved. The family link still works.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const publish = el("button", { class: "ghost", type: "button" }, ["Publish to the family"]);
+  publish.addEventListener("click", async () => {
+    if (!state.confirmPublish) {
+      state.confirmPublish = true;
+      state.notice = "Press publish once more. Wishes lock, and each person can see their own match.";
+      render();
+      return;
+    }
+    try {
+      await api("/api/organizer/publish", { method: "POST", organizer: true });
+      state.notice = "Published. The family can log in for their match.";
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const fresh = el("button", { class: "ghost", type: "button" }, ["Make another gathering"]);
+  fresh.addEventListener("click", () => {
+    state.slug = "";
+    state.desk = null;
+    state.hostStep = "home";
+    state.notice = "";
+    render();
+  });
+  return el("div", { class: "stack" }, [
+    el("section", { class: "card" }, [
+      el("h2", {}, ["Family link"]),
+      el("p", { class: "hint" }, ["Send this link to the group. It opens their draw, with your title, budget, themes, and party details."]),
+      alertBox(state.notice),
+      field("Link to send", link),
+      el("p", { class: "fine" }, [`Gathering code: ${desk.slug}`]),
+      players,
+      desk.themeFinalized ? el("p", { class: "budget-line" }, ["The theme is final. Wishes can be written."]) : null,
+      desk.registrationClosed && !desk.themeFinalized ? el("p", { class: "fine" }, [`Registration is closed. ${desk.voteCount} of ${desk.players.length} have voted.`]) : null,
+      desk.published ? el("p", { class: "budget-line" }, ["This draw is published."]) : null,
+      ...pairings,
+      desk.published ? null : el("div", { class: "row" }, [desk.registrationClosed ? null : closeRegistration, shuffle, publish]),
+      fresh,
+    ]),
+    el("section", { class: "card" }, [
+      el("h2", {}, ["Gathering settings"]),
+      eventForm,
+    ]),
+  ]);
+}
+
+const views = {
+  wish: renderWish,
+  theme: renderTheme,
+  wall: renderWall,
+  match: renderMatch,
+  request: renderRequest,
+};
+
+let renderTicket = 0;
+
+async function render() {
+  const ticket = ++renderTicket;
+  document.querySelector(".app")?.classList.toggle("is-host", state.mode === "host");
+  const tabs = document.querySelector(".tabs");
+  const organizer = document.querySelector(".organizer-link");
+  if (tabs) tabs.hidden = state.mode === "host";
+  if (organizer) organizer.hidden = true;
+  if (state.mode === "family") paintStatus();
+  const next = state.mode === "host" ? await renderHost() : await (views[state.view] || renderWish)();
+  if (ticket !== renderTicket) return;
+  main.replaceChildren(next);
+}
+
+document.querySelectorAll("[data-view]").forEach((button) => {
+  button.addEventListener("click", () => setView(button.dataset.view));
+});
+
+if (state.mode === "family") {
+  await loadMe();
+  try { await refreshStatus(); } catch (error) {
+    state.notice = error.message;
+  }
+}
+await render();
+
+if (state.mode === "family") {
+  setInterval(async () => {
+    try {
+      await refreshStatus();
+      const typing = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName);
+      if (!typing && ["wall", "match", "theme", "request"].includes(state.view)) await render();
+    } catch { /* leave the page as it is */ }
+  }, 8000);
+}

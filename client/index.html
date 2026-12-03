@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Christmas Draw</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560;9..144,700&family=Nunito:wght@500;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="sky" aria-hidden="true"></div>
+    <div class="app">
+      <header class="mast">
+        <p class="eyebrow">Christmas Draw</p>
+        <h1>Christmas Draw</h1>
+        <p class="lede">A Secret Santa draw, and the invitation to the party.</p>
+        <div id="status-line" class="gate" role="status">
+          <p class="gate-kicker">The gate</p>
+          <p class="gate-count">Gathering the family…</p>
+          <p class="gate-detail"></p>
+        </div>
+      </header>
+      <main id="main"></main>
+      <nav class="tabs" aria-label="Sections">
+        <button type="button" data-view="wish" aria-current="page">Wish</button>
+        <button type="button" data-view="theme">Theme</button>
+        <button type="button" data-view="wall">Wall</button>
+        <button type="button" data-view="match">Match</button>
+        <button type="button" data-view="request">Special<br>request</button>
+      </nav>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
