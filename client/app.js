@@ -414,7 +414,9 @@ async function renderTheme() {
       render();
     }
   });
-  const vote = el("button", { class: "primary", type: "button", disabled: lockedVote ? "true" : null }, [data.myVote ? "Your vote is in" : "Cast my one vote"]);
+  const vote = el("button", { class: "primary", type: "button", disabled: lockedVote ? "true" : null }, [
+    data.themeFinalized ? "The vote is closed" : data.myVote ? "Your vote is in" : "Cast my one vote",
+  ]);
   vote.addEventListener("click", async () => {
     const selected = choices.querySelector("input:checked");
     if (!token()) { state.notice = "Open Entrance ticket and log in before you vote."; render(); return; }

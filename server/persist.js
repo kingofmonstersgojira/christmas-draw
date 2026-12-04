@@ -12,7 +12,8 @@ function enabled() {
 }
 
 function missing(error) {
-  return error?.statusCode === 404 || /not found/i.test(String(error?.message || ""));
+  const text = String(error?.message || "");
+  return error?.statusCode === 404 || /not found|requested blob does not exist/i.test(text);
 }
 
 async function readStream(stream) {
