@@ -4,14 +4,14 @@ import path from "path";
 import { fileURLToPath } from "url";
 import express from "express";
 import { openDatabase, isPublished, databasePath } from "./db.js";
-import { rememberDraw, restoreDraw } from "./persist.js";
+import { acquireDrawLock, blobEtag, readFreshDraw, releaseDrawLock, restoreDraw, saveDraw } from "./persist.js";
 import { derangement } from "./draw.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, "..");
 const config = loadConfig();
 await restoreDraw(databasePath(root));
-const db = openDatabase(root);
+let db = openDatabase(root);
 export const ready = Promise.resolve();
 
 function loadConfig() {
@@ -30,15 +30,86 @@ const IDEA_KINDS = {
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "32kb" }));
+
+function replaceDatabase(bytes) {
+  const file = databasePath(root);
+  try { db.close(); } catch { /* the file is being replaced */ }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  for (const extra of ["-wal", "-shm"]) {
+    try { fs.unlinkSync(file + extra); } catch { /* no leftover journal */ }
+  }
+  db = openDatabase(root);
+}
+
+async function ensureFresh() {
+  const bytes = await readFreshDraw(databasePath(root));
+  if (bytes) replaceDatabase(bytes);
+}
+
+let drawQueue = Promise.resolve();
+function enqueueDraw(task) {
+  const run = drawQueue.then(task, task);
+  drawQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 app.use((req, res, next) => {
-  if (req.method === "GET" || req.method === "HEAD") return next();
-  const send = res.json.bind(res);
-  res.json = async (body) => {
-    try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* the file is still saved */ }
-    await rememberDraw(databasePath(root));
-    return send(body);
-  };
-  next();
+  if (!req.path.startsWith("/api")) return next();
+  enqueueDraw(async () => {
+    const mutating = req.method !== "GET" && req.method !== "HEAD";
+    let locked = false;
+    try {
+      await ensureFresh();
+      if (mutating && process.env.BLOB_READ_WRITE_TOKEN) {
+        await acquireDrawLock();
+        locked = true;
+        await ensureFresh();
+      }
+      const etag = blobEtag();
+      await new Promise((resolve) => {
+        const send = res.json.bind(res);
+        let answered = false;
+        res.json = async (body) => {
+          if (answered) return send(body);
+          answered = true;
+          try {
+            if (mutating && process.env.BLOB_READ_WRITE_TOKEN) {
+              try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* the main file still holds the rows */ }
+              await saveDraw(databasePath(root), etag);
+            }
+            await send(body);
+          } catch (error) {
+            console.error("Could not save the draw.", error);
+            if (!res.headersSent) {
+              res.status(503);
+              await send({ error: "Could not save the gathering. Try again." });
+            }
+          } finally {
+            resolve();
+          }
+        };
+        try {
+          next();
+        } catch (error) {
+          console.error(error);
+          if (!answered && !res.headersSent) {
+            answered = true;
+            res.status(500).json({ error: "Something went wrong." });
+          }
+          resolve();
+        }
+      });
+    } catch (error) {
+      if (!res.headersSent) {
+        res.status(error.status || 503).json({ error: error.message || "The gathering is busy. Try again." });
+      }
+    } finally {
+      if (locked) await releaseDrawLock();
+    }
+  }).catch((error) => {
+    if (!res.headersSent) next(error);
+  });
 });
 
 const attempts = new Map();
@@ -190,6 +261,12 @@ function tryFinalizeTheme(groupId) {
   if (players < 1 || votes < players) return false;
   db.prepare("UPDATE group_draw SET theme_finalized = 1 WHERE group_id = ?").run(groupId);
   return true;
+}
+
+function requestOrigin(req) {
+  const proto = String(req.get("x-forwarded-proto") || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+  return `${proto}://${host}`;
 }
 
 function loadGroup(req, res, next) {
@@ -426,13 +503,25 @@ app.post("/api/register", rateLimit, loadGroup, (req, res) => {
 app.post("/api/login", rateLimit, loadGroup, (req, res) => {
   const username = String(req.body?.username ?? "").trim();
   const pin = String(req.body?.pin ?? "");
-  const user = db.prepare("SELECT * FROM users WHERE group_id = ? AND username = ?").get(req.group.id, username);
-  if (!user || !verifyPin(pin, user.pin_hash)) {
-    return fail(res, 401, "That username and PIN do not match.");
+  const user = db.prepare("SELECT * FROM users WHERE group_id = ? AND username = ? COLLATE NOCASE").get(req.group.id, username);
+  if (user && verifyPin(pin, user.pin_hash)) {
+    const token = randomBytes(32).toString("hex");
+    db.prepare("INSERT INTO sessions (token, user_id) VALUES (?, ?)").run(token, user.id);
+    return res.json({ token, user: publicProfile(user), published: isPublished(db, req.group.id) });
   }
-  const token = randomBytes(32).toString("hex");
-  db.prepare("INSERT INTO sessions (token, user_id) VALUES (?, ?)").run(token, user.id);
-  return res.json({ token, user: publicProfile(user), published: isPublished(db, req.group.id) });
+  if (!user) {
+    const others = db.prepare(`
+      SELECT g.slug, g.group_name
+      FROM users u
+      JOIN groups g ON g.id = u.group_id
+      WHERE u.username = ? COLLATE NOCASE AND u.group_id <> ?
+    `).all(username, req.group.id);
+    if (others.length) {
+      const other = others[0];
+      return fail(res, 401, `That login is for a different gathering, ${other.group_name}. Open ${requestOrigin(req)}/g/${other.slug}`);
+    }
+  }
+  return fail(res, 401, "That username and PIN do not match.");
 });
 
 app.post("/api/logout", loadGroup, requireUser, (req, res) => {

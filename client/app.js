@@ -1,6 +1,8 @@
 const main = document.querySelector("#main");
 const statusLine = document.querySelector("#status-line");
 const TOKEN_KEY = "santa-token";
+const LAST_HOST_KEY = "santa-last-host";
+const MEMBERSHIPS_KEY = "santa-memberships";
 const groupMatch = location.pathname.match(/^\/g\/([a-zA-Z0-9]+)\/?$/);
 
 const state = {
@@ -36,8 +38,28 @@ function formatBudget(min = state.event.budgetMin, max = state.event.budgetMax, 
   return `${min}–${max} ${currency}`;
 }
 
+function tokenKey(slug = state.slug) {
+  return `santa-token:${slug}`;
+}
+
 function token() {
-  return localStorage.getItem(TOKEN_KEY) || "";
+  if (!state.slug) return "";
+  return localStorage.getItem(tokenKey()) || "";
+}
+
+function memberships() {
+  try { return JSON.parse(localStorage.getItem(MEMBERSHIPS_KEY) || "{}"); } catch { return {}; }
+}
+
+function rememberMembership() {
+  const all = memberships();
+  all[state.slug] = state.event.groupName || state.slug;
+  localStorage.setItem(MEMBERSHIPS_KEY, JSON.stringify(all));
+}
+
+function saveToken(value) {
+  localStorage.setItem(tokenKey(), value);
+  rememberMembership();
 }
 
 async function api(path, options = {}) {
@@ -93,6 +115,11 @@ function moneyRange() {
   return formatBudget();
 }
 
+function voteSentence(votes, players) {
+  const verb = Number(votes) === 1 ? "has" : "have";
+  return `${votes} of ${players} ${verb} voted`;
+}
+
 function paintStatus() {
   const event = state.event;
   document.querySelector(".mast h1").textContent = event.groupName || "Secret Santa";
@@ -114,8 +141,8 @@ function paintStatus() {
     kicker.textContent = "Vote is open";
     count.textContent = people;
     detail.textContent = names.length
-      ? `${state.voteCount} of ${state.playerCount} have voted. Leaning toward ${names.join(" and ")}.`
-      : "Join, vote for a gift theme, then write your wish after the vote closes.";
+      ? `${voteSentence(state.voteCount, state.playerCount)}. Leaning toward ${names.join(" and ")}.`
+      : "Join, vote for a gift theme, then write your wish after the organiser closes the vote.";
   }
 }
 
@@ -152,6 +179,19 @@ function admissionTicket() {
 
 async function loadMe() {
   if (!token()) {
+    const legacy = localStorage.getItem(TOKEN_KEY);
+    if (legacy && state.slug) {
+      try {
+        const data = await api("/api/me", { headers: { Authorization: `Bearer ${legacy}` } });
+        localStorage.setItem(tokenKey(), legacy);
+        localStorage.removeItem(TOKEN_KEY);
+        state.me = data.user;
+        state.published = data.published;
+        return;
+      } catch {
+        localStorage.removeItem(TOKEN_KEY);
+      }
+    }
     state.me = null;
     return;
   }
@@ -160,9 +200,35 @@ async function loadMe() {
     state.me = data.user;
     state.published = data.published;
   } catch {
-    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(tokenKey());
     state.me = null;
   }
+}
+
+function elsewhereNote() {
+  const others = Object.entries(memberships()).filter(([slug]) => slug !== state.slug && localStorage.getItem(`santa-token:${slug}`));
+  if (!others.length) return null;
+  const links = others.flatMap(([slug, name], index) => {
+    const link = el("a", { href: `/g/${slug}` }, [name || slug]);
+    return index === 0 ? [link] : [", ", link];
+  });
+  return el("p", { class: "hint" }, [
+    "You are still logged in to ",
+    ...links,
+    `. This page is ${state.event.groupName || "this gathering"}.`,
+  ]);
+}
+
+function pinField(name, autocomplete) {
+  return el("input", {
+    name,
+    type: "password",
+    inputmode: "numeric",
+    autocomplete,
+    minlength: "4",
+    maxlength: "4",
+    required: "true",
+  });
 }
 
 function wishFields(values = {}, locked = false) {
@@ -181,10 +247,11 @@ function renderEntrance() {
         el("button", { type: "button", class: "ghost", "aria-pressed": isNew ? "true" : "false", onClick: () => { state.authMode = "new"; render(); } }, ["I'm new"]),
         el("button", { type: "button", class: "ghost", "aria-pressed": isNew ? "false" : "true", onClick: () => { state.authMode = "back"; render(); } }, ["Welcome back"]),
       ]),
+      elsewhereNote(),
       alertBox(state.notice),
       field("Username", el("input", { name: "username", autocomplete: "username", maxlength: "20", required: "true", placeholder: "Any username you like" })),
-      field("4-digit PIN", el("input", { name: "pin", inputmode: "numeric", autocomplete: "current-password", minlength: "4", maxlength: "4", required: "true" })),
-      isNew ? field("Repeat PIN", el("input", { name: "pinAgain", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true" })) : null,
+      field("4-digit PIN", pinField("pin", isNew ? "new-password" : "current-password")),
+      isNew ? field("Repeat PIN", pinField("pinAgain", "new-password")) : null,
       isNew ? field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", placeholder: "The name your family knows" })) : null,
       el("button", { class: "primary", type: "submit" }, [isNew ? "Join the family" : "Log in"]),
     ]);
@@ -206,10 +273,10 @@ function renderEntrance() {
           method: "POST",
           body: JSON.stringify(body),
         });
-        localStorage.setItem(TOKEN_KEY, data.token);
         state.me = data.user;
         state.published = data.published;
         await refreshStatus();
+        saveToken(data.token);
         render();
       } catch (error) {
         state.notice = error.message;
@@ -242,7 +309,7 @@ function renderEntrance() {
       ? "This ticket is yours. Your gift for Santa lives in My profile."
       : "This ticket is yours. Vote for a theme, then add your gift from My profile."]),
     profile,
-    el("button", { class: "ghost", type: "button", onClick: logout }, ["Log out"]),
+    el("button", { class: "ghost", type: "button", onClick: logout }, [`Log out of ${state.event.groupName || "this gathering"}`]),
   ]);
 }
 
@@ -267,7 +334,7 @@ function renderProfile() {
       : "Your real name is what your Secret Santa will see. The gift opens here after the theme vote closes."]),
     locked ? null : el("button", { class: "primary", type: "submit" }, [wishesOpen ? "Save my profile" : "Save my name"]),
     back,
-    el("button", { class: "ghost", type: "button", onClick: logout }, ["Log out"]),
+    el("button", { class: "ghost", type: "button", onClick: logout }, [`Log out of ${state.event.groupName || "this gathering"}`]),
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -298,7 +365,7 @@ function renderProfile() {
 
 async function logout() {
   try { await api("/api/logout", { method: "POST", auth: true }); } catch { /* already signed out */ }
-  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(tokenKey());
   state.me = null;
   state.notice = "";
   setView("ticket");
@@ -312,16 +379,16 @@ async function renderTheme() {
   const bannerText = leaders.length
     ? leaders.map((leader) => leader.label).join(" and ")
     : "No votes yet";
-  const progress = `${data.totalVotes} of ${data.playerCount} have voted.`;
+  const progress = `${voteSentence(data.totalVotes, data.playerCount)}.`;
   const detail = data.themeFinalized
     ? `Final. ${leaders.length > 1 ? "It is a tie." : progress}`
     : leaders.length
       ? `${leaders.length > 1 ? "It is a tie so far. " : ""}${progress}`
       : "Be the first to vote.";
   const lockedVote = Boolean(data.myVote) || data.themeFinalized;
-  const choices = el("div", { class: "stack" }, data.choices.map((choice) => {
+  const choices = el("div", { class: "stack choices" }, data.choices.map((choice) => {
     const input = el("input", { type: "radio", name: "theme", value: choice.key });
-    if (data.myVote === choice.key) input.checked = true;
+    if (data.myVote === choice.key || (data.choices.length === 1 && !lockedVote)) input.checked = true;
     if (lockedVote) input.disabled = true;
     return el("label", { class: "choice" }, [
       input,
@@ -351,7 +418,14 @@ async function renderTheme() {
   vote.addEventListener("click", async () => {
     const selected = choices.querySelector("input:checked");
     if (!token()) { state.notice = "Open Entrance ticket and log in before you vote."; render(); return; }
-    if (!selected) { state.notice = "Pick a theme first."; render(); return; }
+    if (!selected) {
+      state.notice = "";
+      choices.classList.add("needs-choice");
+      if (!choices.querySelector(".choice-error")) {
+        choices.prepend(el("p", { class: "alert choice-error" }, ["Pick a theme on this list."]));
+      }
+      return;
+    }
     try {
       await api("/api/themes/vote", { method: "POST", auth: true, body: JSON.stringify({ choiceKey: selected.value }) });
       state.notice = "Vote saved. You can only vote once.";
@@ -366,7 +440,7 @@ async function renderTheme() {
     el("h2", {}, ["Family theme"]),
     el("div", { class: "banner" }, [el("strong", {}, [bannerText]), el("p", { class: "fine" }, [detail])]),
     el("p", { class: "hint" }, [data.choices.length
-      ? `You can only vote once. When everyone who registered has voted, the theme is final. Then you go back and write the gift you want. The organiser set the budget at ${moneyRange()}.`
+      ? `You can only vote once. The organiser closes registration when everyone has joined. Once it is closed and every person has voted, the theme is final and the gift form opens. The organiser set the budget at ${moneyRange()}.`
       : "No themes yet. Suggest one below, then everyone can vote on it."]),
     alertBox(state.notice),
     data.choices.length ? choices : null,
@@ -642,10 +716,32 @@ function gatheringFields(values = {}) {
   ];
 }
 
+function hostedGatherings() {
+  try { return JSON.parse(localStorage.getItem("santa-hosted") || "[]"); } catch { return []; }
+}
+
+function gatheringList(onPick) {
+  const saved = hostedGatherings();
+  if (!saved.length) return null;
+  const buttons = saved.map((item) => {
+    const known = Boolean(sessionStorage.getItem(adminKey(item.slug)));
+    const button = el("button", { class: "ghost", type: "button" }, [
+      known ? `${item.name || item.slug} — PIN saved on this browser` : (item.name || item.slug),
+    ]);
+    button.addEventListener("click", () => onPick(item));
+    return button;
+  });
+  return el("div", { class: "stack" }, [
+    el("p", { class: "fine" }, ["Your gatherings."]),
+    ...buttons,
+  ]);
+}
+
 function rememberGathering(slug, adminCode) {
   state.slug = slug;
   sessionStorage.setItem(adminKey(slug), adminCode);
-  const saved = JSON.parse(localStorage.getItem("santa-hosted") || "[]");
+  sessionStorage.setItem(LAST_HOST_KEY, slug);
+  const saved = hostedGatherings();
   const next = [{ slug, name: state.event.groupName || slug }, ...saved.filter((item) => item.slug !== slug)].slice(0, 8);
   localStorage.setItem("santa-hosted", JSON.stringify(next));
 }
@@ -675,7 +771,8 @@ function homeCard(title, hint, label, onClick) {
 async function renderHost() {
   const gate = document.querySelector(".gate");
   if (gate) gate.hidden = true;
-  const ready = Boolean(state.slug && sessionStorage.getItem(adminKey()));
+  const ready = Boolean(state.slug && sessionStorage.getItem(adminKey()))
+    && !["switch", "open", "create", "created"].includes(state.hostStep);
   const pending = pendingGathering();
   if (!ready && pending && state.hostStep === "home") state.hostStep = "created";
   document.querySelector(".mast h1").textContent = ready
@@ -721,8 +818,8 @@ async function renderHost() {
       const pinForm = el("form", { class: "stack" }, [
         alertBox(state.notice),
         field("Gathering code", el("input", { readonly: "true", value: pending.slug })),
-        field("Create a 4-digit admin PIN", el("input", { name: "pin", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true", autocomplete: "new-password" })),
-        field("Repeat the admin PIN", el("input", { name: "pinAgain", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true" })),
+        field("Create a 4-digit admin PIN", pinField("pin", "new-password")),
+        field("Repeat the admin PIN", pinField("pinAgain", "new-password")),
         el("button", { class: "primary", type: "submit" }, ["Save and show the family link"]),
       ]);
       pinForm.addEventListener("submit", async (event) => {
@@ -757,47 +854,90 @@ async function renderHost() {
       ]);
     }
 
-    const saved = JSON.parse(localStorage.getItem("santa-hosted") || "[]");
-    if (state.hostStep === "open") {
-      const back = el("button", { class: "ghost", type: "button" }, ["Back"]);
-      back.addEventListener("click", () => { state.hostStep = "home"; state.slug = ""; state.notice = ""; render(); });
+    if (state.hostStep === "open" || state.hostStep === "switch") {
+      const knownPin = Boolean(state.slug && sessionStorage.getItem(adminKey()));
+      const back = el("button", { class: "ghost", type: "button" }, [knownPin ? "Back to this gathering" : "Back"]);
+      back.addEventListener("click", () => {
+        state.hostStep = "home";
+        state.notice = "";
+        if (!sessionStorage.getItem(adminKey())) state.slug = "";
+        render();
+      });
+      const codeKnown = Boolean(state.slug);
       const reopen = el("form", { class: "stack" }, [
         alertBox(state.notice),
-        field("Gathering code", el("input", { name: "slug", maxlength: "12", required: "true", value: state.slug || "", placeholder: "abc123" })),
-        field("Admin PIN", el("input", { name: "code", required: "true", autocomplete: "off", placeholder: "4-digit PIN" })),
+        field("Gathering code", el("input", {
+          name: "slug",
+          maxlength: "12",
+          required: "true",
+          value: state.slug || "",
+          placeholder: "abc123",
+          readonly: codeKnown ? "true" : null,
+        })),
+        field("Admin PIN", el("input", {
+          name: "code",
+          type: "password",
+          inputmode: "numeric",
+          required: "true",
+          autocomplete: "current-password",
+          placeholder: "Admin PIN",
+        })),
         el("button", { class: "primary", type: "submit" }, ["Open this gathering"]),
       ]);
       reopen.addEventListener("submit", async (event) => {
         event.preventDefault();
-        state.slug = reopen.slug.value.trim().toLowerCase();
-        sessionStorage.setItem(adminKey(), reopen.code.value.trim());
+        const slug = reopen.slug.value.trim().toLowerCase();
+        const pin = reopen.code.value.trim();
+        state.slug = slug;
+        sessionStorage.setItem(adminKey(slug), pin);
         try {
           state.desk = await api("/api/organizer", { organizer: true });
           state.event = state.desk.event;
           state.notice = "";
           state.hostStep = "home";
-          rememberGathering(state.slug, reopen.code.value.trim());
+          rememberGathering(slug, pin);
           render();
         } catch (error) {
-          sessionStorage.removeItem(adminKey());
+          sessionStorage.removeItem(adminKey(slug));
           state.notice = error.message;
           render();
         }
       });
-      const recent = saved.map((item) => {
-        const button = el("button", { class: "ghost", type: "button" }, [item.name || item.slug]);
-        button.addEventListener("click", () => {
+      const list = gatheringList(async (item) => {
+        const pin = sessionStorage.getItem(adminKey(item.slug));
+        if (!pin) {
           state.slug = item.slug;
-          state.notice = "";
+          state.hostStep = "open";
+          state.notice = `Type the admin PIN for ${item.name || item.slug}. The code is filled in.`;
           render();
-        });
-        return button;
+          return;
+        }
+        state.slug = item.slug;
+        try {
+          state.desk = await api("/api/organizer", { organizer: true });
+          state.event = state.desk.event;
+          state.hostStep = "home";
+          state.notice = `Opened ${state.event.groupName || item.name}. This browser already had the PIN.`;
+          rememberGathering(item.slug, pin);
+          render();
+        } catch (error) {
+          sessionStorage.removeItem(adminKey(item.slug));
+          state.notice = error.message;
+          render();
+        }
       });
+      const create = el("button", { class: "ghost", type: "button" }, ["Create a Group"]);
+      create.addEventListener("click", () => { state.hostStep = "create"; state.notice = ""; render(); });
       return el("section", { class: "card" }, [
-        el("h2", {}, ["Open an existing gathering"]),
-        el("p", { class: "hint" }, ["Use the gathering code and the 4-digit admin PIN you saved."]),
-        reopen,
-        recent.length ? el("div", { class: "stack" }, recent) : null,
+        el("h2", {}, [state.hostStep === "switch" ? "Switch gathering" : "Open an existing gathering"]),
+        el("p", { class: "hint" }, [knownPin
+          ? "Pick a gathering. When this browser already has the PIN, one click opens it."
+          : codeKnown
+            ? "The gathering code is filled in. Type the admin PIN."
+            : "Use the gathering code and the 4-digit admin PIN you saved."]),
+        knownPin ? null : reopen,
+        list,
+        state.hostStep === "switch" ? create : null,
         back,
       ]);
     }
@@ -829,7 +969,17 @@ async function renderHost() {
     state.slug = "";
     return renderHost();
   }
-  paintStatus();
+  try {
+    await refreshStatus();
+  } catch {
+    state.playerCount = desk.players.length;
+    state.voteCount = desk.voteCount;
+    state.themeFinalized = desk.themeFinalized;
+    state.registrationClosed = desk.registrationClosed;
+    state.published = desk.published;
+    state.event = desk.event;
+    paintStatus();
+  }
   const link = el("input", { readonly: "true", value: familyLink(desk.slug) });
   const pairings = desk.pairings.length
     ? desk.pairings.map((pair) => el("p", { class: "pair" }, [`${pair.giver} buys for ${pair.receiver}${pair.wishText ? ` — ${pair.wishText}` : ""}`]))
@@ -900,11 +1050,9 @@ async function renderHost() {
       render();
     }
   });
-  const fresh = el("button", { class: "ghost", type: "button" }, ["Make another gathering"]);
+  const fresh = el("button", { class: "ghost", type: "button" }, ["Switch gathering"]);
   fresh.addEventListener("click", () => {
-    state.slug = "";
-    state.desk = null;
-    state.hostStep = "home";
+    state.hostStep = "switch";
     state.notice = "";
     render();
   });
@@ -917,7 +1065,7 @@ async function renderHost() {
       el("p", { class: "fine" }, [`Gathering code: ${desk.slug}`]),
       players,
       desk.themeFinalized ? el("p", { class: "budget-line" }, ["The theme is final. Wishes can be written."]) : null,
-      desk.registrationClosed && !desk.themeFinalized ? el("p", { class: "fine" }, [`Registration is closed. ${desk.voteCount} of ${desk.players.length} have voted.`]) : null,
+      desk.registrationClosed && !desk.themeFinalized ? el("p", { class: "fine" }, [`Registration is closed. ${voteSentence(desk.voteCount, desk.players.length)}.`]) : null,
       desk.published ? el("p", { class: "budget-line" }, ["This draw is published."]) : null,
       ...pairings,
       desk.published ? null : el("div", { class: "row" }, [desk.registrationClosed ? null : closeRegistration, shuffle, publish]),
@@ -974,6 +1122,11 @@ async function render() {
 document.querySelectorAll("[data-view]").forEach((button) => {
   button.addEventListener("click", () => setView(button.dataset.view));
 });
+
+if (state.mode === "host") {
+  const last = sessionStorage.getItem(LAST_HOST_KEY);
+  if (last && sessionStorage.getItem(adminKey(last))) state.slug = last;
+}
 
 if (state.mode === "family") {
   await loadMe();
