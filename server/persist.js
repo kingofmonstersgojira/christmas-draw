@@ -26,17 +26,33 @@ export function blobEtag() {
   return currentEtag;
 }
 
+async function apiEtag(pathname) {
+  try {
+    const meta = await head(pathname);
+    return meta?.etag || "";
+  } catch (error) {
+    if (missing(error)) return "";
+    throw error;
+  }
+}
+
+function writeDraw(filePath, bytes) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, bytes);
+  for (const extra of ["-wal", "-shm"]) {
+    try { fs.unlinkSync(filePath + extra); } catch { /* no leftover journal */ }
+  }
+}
+
 export async function restoreDraw(filePath) {
   if (!enabled()) return false;
   try {
+    const etag = await apiEtag(PATHNAME);
+    if (!etag) return false;
     const result = await get(PATHNAME, { access: "private", useCache: false });
     if (result?.statusCode !== 200 || !result.stream) return false;
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, await readStream(result.stream));
-    for (const extra of ["-wal", "-shm"]) {
-      try { fs.unlinkSync(filePath + extra); } catch { /* no leftover journal */ }
-    }
-    currentEtag = result.blob?.etag || "";
+    writeDraw(filePath, await readStream(result.stream));
+    currentEtag = etag;
     return true;
   } catch (error) {
     if (!missing(error)) console.error("Could not restore the draw.", error);
@@ -46,26 +62,16 @@ export async function restoreDraw(filePath) {
 
 export async function readFreshDraw(filePath) {
   if (!enabled()) return null;
-  try {
-    const result = await get(PATHNAME, {
-      access: "private",
-      useCache: false,
-      ...(currentEtag ? { ifNoneMatch: currentEtag } : {}),
-    });
-    if (result?.statusCode === 304 && fs.existsSync(filePath)) return null;
-    if (result?.statusCode === 304) {
-      const again = await get(PATHNAME, { access: "private", useCache: false });
-      if (again?.statusCode !== 200 || !again.stream) return null;
-      currentEtag = again.blob?.etag || "";
-      return await readStream(again.stream);
-    }
-    if (result?.statusCode !== 200 || !result.stream) return null;
-    currentEtag = result.blob?.etag || currentEtag;
-    return await readStream(result.stream);
-  } catch (error) {
-    if (missing(error)) return null;
-    throw error;
+  const etag = await apiEtag(PATHNAME);
+  if (!etag) {
+    currentEtag = "";
+    return null;
   }
+  if (etag === currentEtag && fs.existsSync(filePath)) return null;
+  const result = await get(PATHNAME, { access: "private", useCache: false });
+  if (result?.statusCode !== 200 || !result.stream) return null;
+  currentEtag = etag;
+  return readStream(result.stream);
 }
 
 export async function saveDraw(filePath, etag) {
