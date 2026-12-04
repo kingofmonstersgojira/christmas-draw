@@ -6,7 +6,8 @@ const groupMatch = location.pathname.match(/^\/g\/([a-zA-Z0-9]+)\/?$/);
 const state = {
   mode: groupMatch ? "family" : "host",
   slug: groupMatch ? groupMatch[1].toLowerCase() : "",
-  view: "wish",
+  view: "ticket",
+  showProfile: false,
   me: null,
   published: false,
   playerCount: 0,
@@ -78,6 +79,7 @@ function alertBox(message) {
 
 function setView(view) {
   state.view = view;
+  state.showProfile = false;
   state.notice = "";
   state.confirmPublish = false;
   document.querySelectorAll(".tabs [data-view]").forEach((button) => {
@@ -171,7 +173,7 @@ function wishFields(values = {}, locked = false) {
   ];
 }
 
-function renderWish() {
+function renderEntrance() {
   if (!state.me) {
     const isNew = state.authMode === "new";
     const form = el("form", { class: "stack" }, [
@@ -180,10 +182,10 @@ function renderWish() {
         el("button", { type: "button", class: "ghost", "aria-pressed": isNew ? "false" : "true", onClick: () => { state.authMode = "back"; render(); } }, ["Welcome back"]),
       ]),
       alertBox(state.notice),
-      field("Username", el("input", { name: "username", autocomplete: "username", maxlength: "20", required: "true" })),
+      field("Username", el("input", { name: "username", autocomplete: "username", maxlength: "20", required: "true", placeholder: "Any username you like" })),
       field("4-digit PIN", el("input", { name: "pin", inputmode: "numeric", autocomplete: "current-password", minlength: "4", maxlength: "4", required: "true" })),
       isNew ? field("Repeat PIN", el("input", { name: "pinAgain", inputmode: "numeric", minlength: "4", maxlength: "4", required: "true" })) : null,
-      isNew ? field("Real name", el("input", { name: "realName", maxlength: "40", required: "true" })) : null,
+      isNew ? field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", placeholder: "The name your family knows" })) : null,
       el("button", { class: "primary", type: "submit" }, [isNew ? "Join the family" : "Log in"]),
     ]);
     form.addEventListener("submit", async (event) => {
@@ -218,22 +220,53 @@ function renderWish() {
       el("p", { class: "seal" }, [`Gift budget ${moneyRange()}`]),
       el("h2", {}, [isNew ? "Put your name in the hat" : "Come back in"]),
       el("p", { class: "hint" }, [isNew
-        ? "Join with a username and PIN. Then vote for the gift theme. When the vote closes, come back here and write the gift you want."
-        : "Use the same username and PIN. Your gift is written after the theme vote closes."]),
+        ? "Put your real name. Your Secret Santa will see it when the names come out. Your username can be anything you like."
+        : "Use the same username and PIN to open your entrance ticket."]),
       form,
     ]);
   }
 
+  if (state.showProfile) return renderProfile();
+
+  const needsGift = state.themeFinalized && !String(state.me.wishText || "").trim() && !state.published;
+  const profile = el("button", { class: needsGift ? "primary" : "ghost", type: "button" }, [needsGift ? "Add my gift" : "My profile"]);
+  profile.addEventListener("click", () => {
+    state.showProfile = true;
+    state.notice = "";
+    render();
+  });
+  return el("section", { class: "card" }, [
+    el("h2", {}, ["Entrance ticket"]),
+    admissionTicket(),
+    el("p", { class: "hint" }, [state.themeFinalized
+      ? "This ticket is yours. Your gift for Santa lives in My profile."
+      : "This ticket is yours. Vote for a theme, then add your gift from My profile."]),
+    profile,
+    el("button", { class: "ghost", type: "button", onClick: logout }, ["Log out"]),
+  ]);
+}
+
+function renderProfile() {
   const locked = state.published;
   const wishesOpen = state.themeFinalized;
   const fields = wishesOpen
     ? wishFields(state.me, locked)
     : [field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", value: state.me.realName || "" }))];
+  const back = el("button", { class: "ghost", type: "button" }, ["Back to my ticket"]);
+  back.addEventListener("click", () => {
+    state.showProfile = false;
+    state.notice = "";
+    render();
+  });
   const form = el("form", { class: "stack" }, [
     alertBox(state.notice),
+    el("p", { class: "fine" }, [`Username: ${state.me.username}. That one stays as you chose it.`]),
     ...fields,
-    locked ? null : el("button", { class: "primary", type: "submit" }, [wishesOpen ? "Save my wish" : "Save my name"]),
-    wishesOpen ? null : el("button", { class: "ghost", type: "button", onClick: () => setView("theme") }, ["Go to the vote"]),
+    el("p", { class: "fine" }, [wishesOpen
+      ? "Your real name is what your Secret Santa will see."
+      : "Your real name is what your Secret Santa will see. The gift opens here after the theme vote closes."]),
+    locked ? null : el("button", { class: "primary", type: "submit" }, [wishesOpen ? "Save my profile" : "Save my name"]),
+    back,
     el("button", { class: "ghost", type: "button", onClick: logout }, ["Log out"]),
   ]);
   form.addEventListener("submit", async (event) => {
@@ -245,6 +278,7 @@ function renderWish() {
       const data = await api("/api/me", { method: "PATCH", auth: true, body: JSON.stringify(body) });
       state.me = data.user;
       state.notice = "Saved.";
+      state.showProfile = false;
       render();
     } catch (error) {
       state.notice = error.message;
@@ -252,15 +286,12 @@ function renderWish() {
     }
   });
   return el("section", { class: "card" }, [
-    admissionTicket(),
-    el("p", { class: "seal" }, [`Gift budget ${moneyRange()}`]),
-    el("h2", {}, [wishesOpen ? "Your wish" : "You are in"]),
-    el("p", { class: "hello" }, [`Hello, ${state.me.realName}.`]),
+    el("h2", {}, ["My profile"]),
     el("p", { class: "hint" }, [locked
-      ? "The draw is published, so this wish stays as it is."
+      ? "The draw is published, so this profile stays as it is."
       : wishesOpen
-        ? `The theme vote is closed. Describe the gift for your Santa. The organiser set the budget at ${moneyRange()}. Example: A pair of red fluffy socks, size M, nothing scratchy.`
-        : "The theme vote is still open. Write the gift you want after it closes."]),
+        ? `Describe the gift for your Santa. The organiser set the budget at ${moneyRange()}.`
+        : "You can correct your real name here. The username you joined with stays the same."]),
     form,
   ]);
 }
@@ -270,7 +301,7 @@ async function logout() {
   localStorage.removeItem(TOKEN_KEY);
   state.me = null;
   state.notice = "";
-  setView("wish");
+  setView("ticket");
 }
 
 async function renderTheme() {
@@ -305,7 +336,7 @@ async function renderTheme() {
   ]);
   suggest.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!token()) { state.notice = "Log in on the Wish tab before you suggest a theme."; render(); return; }
+    if (!token()) { state.notice = "Open Entrance ticket and log in before you suggest a theme."; render(); return; }
     try {
       const label = suggest.elements.namedItem("label").value;
       await api("/api/themes/suggestions", { method: "POST", auth: true, body: JSON.stringify({ label }) });
@@ -319,7 +350,7 @@ async function renderTheme() {
   const vote = el("button", { class: "primary", type: "button", disabled: lockedVote ? "true" : null }, [data.myVote ? "Your vote is in" : "Cast my one vote"]);
   vote.addEventListener("click", async () => {
     const selected = choices.querySelector("input:checked");
-    if (!token()) { state.notice = "Log in on the Wish tab before you vote."; render(); return; }
+    if (!token()) { state.notice = "Open Entrance ticket and log in before you vote."; render(); return; }
     if (!selected) { state.notice = "Pick a theme first."; render(); return; }
     try {
       await api("/api/themes/vote", { method: "POST", auth: true, body: JSON.stringify({ choiceKey: selected.value }) });
@@ -369,7 +400,7 @@ async function renderWall() {
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!token()) { state.notice = "Log in on the Wish tab before you write on the wall."; render(); return; }
+    if (!token()) { state.notice = "Open Entrance ticket and log in before you write on the wall."; render(); return; }
     try {
       const saved = await api("/api/wall/mine", {
         method: "PUT",
@@ -390,7 +421,7 @@ async function renderWall() {
       ? "Names are out beside the notes. This wall is the part of Christmas nobody has to wrap."
       : "Write what you are looking forward to most. It can be heartwarming, a little clever, or the moment you wait for all year. Usernames show for now. Real names appear when the draw is published."]),
     ...notes,
-    token() ? form : el("p", { class: "fine" }, ["Log in on the Wish tab to add yours."]),
+    token() ? form : el("p", { class: "fine" }, ["Log in on Entrance ticket to add yours."]),
   ]);
 }
 
@@ -398,7 +429,7 @@ async function renderMatch() {
   if (!token()) {
     return el("section", { class: "card" }, [
       el("h2", {}, ["Your match"]),
-      el("p", { class: "hint" }, ["Log in on the Wish tab. Only you will see the person you are buying for."]),
+      el("p", { class: "hint" }, ["Log in on Entrance ticket. Only you will see the person you are buying for."]),
     ]);
   }
   const data = await api("/api/match", { auth: true });
@@ -440,7 +471,7 @@ async function renderRequest() {
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!token()) { state.notice = "Log in on the Wish tab before you add an idea."; render(); return; }
+    if (!token()) { state.notice = "Open Entrance ticket and log in before you add an idea."; render(); return; }
     try {
       await api("/api/ideas", {
         method: "POST",
@@ -458,7 +489,7 @@ async function renderRequest() {
     el("h2", {}, ["Special request"]),
     el("p", { class: "hint" }, ["This is for the Christmas gathering, separate from the gifts. Write the food you hope shows up, a game to play, or anything you want the family to do together. Everyone can read it."]),
     ...cards,
-    token() ? form : el("p", { class: "fine" }, ["Log in on the Wish tab to add an idea."]),
+    token() ? form : el("p", { class: "fine" }, ["Log in on Entrance ticket to add an idea."]),
   ]);
 }
 
@@ -900,7 +931,8 @@ async function renderHost() {
 }
 
 const views = {
-  wish: renderWish,
+  ticket: renderEntrance,
+  wish: renderEntrance,
   theme: renderTheme,
   wall: renderWall,
   match: renderMatch,
@@ -908,16 +940,33 @@ const views = {
 };
 
 let renderTicket = 0;
+let shownView = "";
+
+const viewTitles = {
+  ticket: "Entrance ticket",
+  theme: "Family theme",
+  wall: "Looking forward",
+  match: "Your match",
+  request: "Special request",
+};
 
 async function render() {
   const ticket = ++renderTicket;
+  const switching = state.mode === "family" && state.view !== shownView;
   document.querySelector(".app")?.classList.toggle("is-host", state.mode === "host");
   const tabs = document.querySelector(".tabs");
   const organizer = document.querySelector(".organizer-link");
   if (tabs) tabs.hidden = state.mode === "host";
   if (organizer) organizer.hidden = true;
   if (state.mode === "family") paintStatus();
-  const next = state.mode === "host" ? await renderHost() : await (views[state.view] || renderWish)();
+  if (switching) {
+    shownView = state.view;
+    main.replaceChildren(el("section", { class: "card" }, [
+      el("h2", {}, [viewTitles[state.view] || "Entrance ticket"]),
+    ]));
+    document.querySelector("#main .card")?.scrollIntoView({ block: "start" });
+  }
+  const next = state.mode === "host" ? await renderHost() : await (views[state.view] || renderEntrance)();
   if (ticket !== renderTicket) return;
   main.replaceChildren(next);
 }
