@@ -56,6 +56,7 @@ function enqueueDraw(task) {
 
 app.use((req, res, next) => {
   if (!req.path.startsWith("/api")) return next();
+  res.set("Cache-Control", "no-store");
   enqueueDraw(async () => {
     const mutating = req.method !== "GET" && req.method !== "HEAD";
     let locked = false;
@@ -537,27 +538,24 @@ app.get("/api/me", loadGroup, requireUser, (req, res) => {
 });
 
 app.patch("/api/me", loadGroup, requireUser, (req, res) => {
-  if (isPublished(db, req.group.id)) {
-    return fail(res, 403, "The draw is published, so wishes are locked.");
-  }
   const realName = cleanText(req.body?.realName, { min: 1, max: 40, label: "Real name" });
   if (realName.error) return fail(res, 400, realName.error);
-  if (!themeIsFinal(req.group.id)) {
+  const hasWish = req.body?.wishText != null || req.body?.message != null;
+  if (!hasWish) {
     db.prepare("UPDATE users SET real_name = ? WHERE id = ?").run(realName.text, req.user.id);
-    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
-    return res.json({ user: publicProfile(user), published: false });
+  } else {
+    const wishText = cleanText(req.body?.wishText, { min: 2, max: 280, label: "Wish" });
+    if (wishText.error) return fail(res, 400, wishText.error);
+    const message = optionalText(req.body?.message, 280, "Message");
+    if (message.error) return fail(res, 400, message.error);
+    db.prepare(`
+      UPDATE users
+      SET real_name = ?, wish_text = ?, message = ?
+      WHERE id = ?
+    `).run(realName.text, wishText.text, message.text, req.user.id);
   }
-  const wishText = cleanText(req.body?.wishText, { min: 2, max: 280, label: "Wish" });
-  if (wishText.error) return fail(res, 400, wishText.error);
-  const message = cleanText(req.body?.message, { min: 2, max: 280, label: "Message" });
-  if (message.error) return fail(res, 400, message.error);
-  db.prepare(`
-    UPDATE users
-    SET real_name = ?, wish_text = ?, message = ?
-    WHERE id = ?
-  `).run(realName.text, wishText.text, message.text, req.user.id);
   const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
-  return res.json({ user: publicProfile(user), published: false });
+  return res.json({ user: publicProfile(user), published: isPublished(db, req.group.id) });
 });
 
 app.get("/api/themes", loadGroup, (req, res) => {
@@ -694,11 +692,6 @@ app.get("/api/organizer", loadGroup, requireOrganizer, (req, res) => {
 
 app.post("/api/organizer/shuffle", loadGroup, requireOrganizer, (req, res) => {
   if (isPublished(db, req.group.id)) return fail(res, 403, "The draw is already published.");
-  if (!themeIsFinal(req.group.id)) return fail(res, 403, "Close the vote before the shuffle.");
-  const missing = db.prepare(
-    "SELECT COUNT(*) AS n FROM users WHERE group_id = ? AND trim(wish_text) = ''",
-  ).get(req.group.id).n;
-  if (missing) return fail(res, 400, "Wait until every person has written a wish.");
   const users = db.prepare("SELECT id FROM users WHERE group_id = ? ORDER BY id").all(req.group.id);
   let pairs;
   try {
@@ -722,11 +715,6 @@ app.post("/api/organizer/shuffle", loadGroup, requireOrganizer, (req, res) => {
 
 app.post("/api/organizer/publish", loadGroup, requireOrganizer, (req, res) => {
   if (isPublished(db, req.group.id)) return res.json({ published: true });
-  if (!themeIsFinal(req.group.id)) return fail(res, 400, "Close the vote before you publish.");
-  const missing = db.prepare(
-    "SELECT COUNT(*) AS n FROM users WHERE group_id = ? AND trim(wish_text) = ''",
-  ).get(req.group.id).n;
-  if (missing) return fail(res, 400, "Wait until every person has written a wish.");
   const userIds = db.prepare("SELECT id FROM users WHERE group_id = ? ORDER BY id").all(req.group.id).map((row) => row.id);
   const giverIds = db.prepare(`
     SELECT a.giver_id
@@ -736,14 +724,14 @@ app.post("/api/organizer/publish", loadGroup, requireOrganizer, (req, res) => {
     ORDER BY a.giver_id
   `).all(req.group.id).map((row) => row.giver_id);
   if (userIds.length < 2 || giverIds.length !== userIds.length || giverIds.some((id, index) => id !== userIds[index])) {
-    return fail(res, 400, "Shuffle again so every person who joined has a match.");
+    return fail(res, 400, "Draw the names first so every person who joined has a match.");
   }
   const selfMatch = db.prepare(`
     SELECT 1 FROM assignments a
     JOIN users u ON u.id = a.giver_id
     WHERE u.group_id = ? AND a.giver_id = a.receiver_id
   `).get(req.group.id);
-  if (selfMatch) return fail(res, 400, "Shuffle again. Someone was paired with themselves.");
+  if (selfMatch) return fail(res, 400, "Draw the names again. Someone was paired with themselves.");
   db.prepare(`
     UPDATE group_draw
     SET published = 1, registration_closed = 1, published_at = datetime('now')

@@ -69,7 +69,7 @@ async function api(path, options = {}) {
   if (state.slug) headers["X-Group"] = state.slug;
   if (options.auth && token()) headers.Authorization = `Bearer ${token()}`;
   if (options.organizer) headers["X-Organizer-Code"] = sessionStorage.getItem(adminKey()) || "";
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, { ...options, headers, cache: "no-store" });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || "Something went wrong.");
   return data;
@@ -132,18 +132,18 @@ function paintStatus() {
   const names = state.leaders.map((leader) => leader.label);
   if (state.published) {
     kicker.textContent = "Names are out";
-    count.textContent = "Log in for your match";
-    detail.textContent = names.length ? `The gift theme is ${names.join(" and ")}.` : "Open the Match tab after you log in.";
+    count.textContent = token() ? "Your match is on the Match tab" : "Log in for your match";
+    detail.textContent = names.length ? `The gift theme is ${names.join(" and ")}.` : "Open the Match tab.";
   } else if (state.themeFinalized) {
     kicker.textContent = "Vote is closed";
     count.textContent = names.join(" and ") || "The theme is in";
-    detail.textContent = "Come back and write the gift you want.";
+    detail.textContent = "Write my wish is on the Entrance ticket.";
   } else {
     kicker.textContent = "Vote is open";
     count.textContent = people;
     detail.textContent = names.length
       ? `${voteSentence(state.voteCount, state.playerCount)}. Leaning toward ${names.join(" and ")}.`
-      : "Join, vote for a gift theme, then write your wish after the organiser closes the vote.";
+      : "Join in, vote for a gift theme, and use Write my wish on the Entrance ticket whenever you are ready.";
   }
   const list = statusLine.querySelector(".people");
   if (list) {
@@ -241,7 +241,7 @@ function wishFields(values = {}, locked = false) {
   return [
     field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", value: values.realName || "", disabled: locked ? "true" : null })),
     field("The gift I want", el("textarea", { name: "wishText", maxlength: "280", required: "true", placeholder: "Example: A pair of red fluffy socks, size M, nothing scratchy.", disabled: locked ? "true" : null }, [values.wishText || ""])),
-    field("A funny note for your Santa", el("textarea", { name: "message", maxlength: "280", required: "true", placeholder: "Example: If you buy me socks again, I will know it was you.", disabled: locked ? "true" : null }, [values.message || ""])),
+    field("A funny note for your Santa", el("textarea", { name: "message", maxlength: "280", placeholder: "Example: If you buy me socks again, I will know it was you.", disabled: locked ? "true" : null }, [values.message || ""])),
   ];
 }
 
@@ -301,9 +301,9 @@ function renderEntrance() {
 
   if (state.showProfile) return renderProfile();
 
-  const needsGift = state.themeFinalized && !String(state.me.wishText || "").trim() && !state.published;
-  const profile = el("button", { class: needsGift ? "primary" : "ghost", type: "button" }, [needsGift ? "Add my gift" : "My profile"]);
-  profile.addEventListener("click", () => {
+  const hasWish = Boolean(String(state.me.wishText || "").trim());
+  const wish = el("button", { class: hasWish ? "ghost" : "primary", type: "button" }, ["Write my wish"]);
+  wish.addEventListener("click", () => {
     state.showProfile = true;
     state.notice = "";
     render();
@@ -311,20 +311,14 @@ function renderEntrance() {
   return el("section", { class: "card" }, [
     el("h2", {}, ["Entrance ticket"]),
     admissionTicket(),
-    el("p", { class: "hint" }, [state.themeFinalized
-      ? "This ticket is yours. Your gift for Santa lives in My profile."
-      : "This ticket is yours. Vote for a theme, then add your gift from My profile."]),
-    profile,
+    el("p", { class: "hint" }, ["Write my wish is the button on this ticket. You can add it or change it before or after the names are drawn. The Wall stays open too."]),
+    hasWish ? el("p", { class: "wish" }, [state.me.wishText]) : null,
+    wish,
     el("button", { class: "ghost", type: "button", onClick: logout }, [`Log out of ${state.event.groupName || "this gathering"}`]),
   ]);
 }
 
 function renderProfile() {
-  const locked = state.published;
-  const wishesOpen = state.themeFinalized;
-  const fields = wishesOpen
-    ? wishFields(state.me, locked)
-    : [field("Real name", el("input", { name: "realName", maxlength: "40", required: "true", value: state.me.realName || "" }))];
   const back = el("button", { class: "ghost", type: "button" }, ["Back to my ticket"]);
   back.addEventListener("click", () => {
     state.showProfile = false;
@@ -334,19 +328,15 @@ function renderProfile() {
   const form = el("form", { class: "stack" }, [
     alertBox(state.notice),
     el("p", { class: "fine" }, [`Username: ${state.me.username}. That one stays as you chose it.`]),
-    ...fields,
-    el("p", { class: "fine" }, [wishesOpen
-      ? "Your real name is what your Secret Santa will see."
-      : "Your real name is what your Secret Santa will see. The gift opens here after the theme vote closes."]),
-    locked ? null : el("button", { class: "primary", type: "submit" }, [wishesOpen ? "Save my profile" : "Save my name"]),
+    ...wishFields(state.me, false),
+    el("p", { class: "fine" }, ["Your real name is what your Secret Santa will see. The funny note can be left blank."]),
+    el("button", { class: "primary", type: "submit" }, ["Save my wish"]),
     back,
     el("button", { class: "ghost", type: "button", onClick: logout }, [`Log out of ${state.event.groupName || "this gathering"}`]),
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const body = wishesOpen
-      ? { realName: form.realName.value, wishText: form.wishText.value, message: form.message.value }
-      : { realName: form.realName.value };
+    const body = { realName: form.realName.value, wishText: form.wishText.value, message: form.message.value };
     try {
       const data = await api("/api/me", { method: "PATCH", auth: true, body: JSON.stringify(body) });
       state.me = data.user;
@@ -359,12 +349,8 @@ function renderProfile() {
     }
   });
   return el("section", { class: "card" }, [
-    el("h2", {}, ["My profile"]),
-    el("p", { class: "hint" }, [locked
-      ? "The draw is published, so this profile stays as it is."
-      : wishesOpen
-        ? `Describe the gift for your Santa. The organiser set the budget at ${moneyRange()}.`
-        : "You can correct your real name here. The username you joined with stays the same."]),
+    el("h2", {}, ["Write my wish"]),
+    el("p", { class: "hint" }, [`Describe the gift for your Santa. The organiser set the budget at ${moneyRange()}. You can change this after the names are drawn.`]),
     form,
   ]);
 }
@@ -448,7 +434,7 @@ async function renderTheme() {
     el("h2", {}, ["Family theme"]),
     el("div", { class: "banner" }, [el("strong", {}, [bannerText]), el("p", { class: "fine" }, [detail])]),
     el("p", { class: "hint" }, [data.choices.length
-      ? `You can only vote once. The organiser can close the vote even if some people have not voted. When the vote closes, the gift form opens. The organiser set the budget at ${moneyRange()}.`
+      ? `You can only vote once. The organiser can close the vote even if some people have not voted. Write my wish is the button on the Entrance ticket, before or after the names are drawn. The organiser set the budget at ${moneyRange()}.`
       : "No themes yet. Suggest one below, then everyone can vote on it."]),
     alertBox(state.notice),
     data.choices.length ? choices : null,
@@ -523,9 +509,9 @@ async function renderMatch() {
     el("p", { class: "seal" }, ["Only you can see this"]),
     el("h2", {}, ["You are buying for"]),
     el("p", { class: "match-name" }, [match.realName]),
-    el("p", { class: "wish" }, [match.wishText]),
+    el("p", { class: "wish" }, [String(match.wishText || "").trim() ? match.wishText : "No wish yet. They can still write one."]),
     el("p", { class: "budget-line" }, [`The organiser set the gift budget at ${formatBudget(match.budgetMin, match.budgetMax, match.currency)}.`]),
-    el("p", { class: "message" }, [match.message]),
+    String(match.message || "").trim() ? el("p", { class: "message" }, [match.message]) : null,
   ]);
 }
 
@@ -988,10 +974,10 @@ async function renderHost() {
   const link = el("input", { readonly: "true", value: familyLink(desk.slug) });
   const pairings = desk.pairings.length
     ? desk.pairings.map((pair) => el("p", { class: "pair" }, [`${pair.giver} buys for ${pair.receiver}${pair.wishText ? ` — ${pair.wishText}` : ""}`]))
-    : [el("p", { class: "hint" }, ["No draw yet. Draw the names after the vote is closed and every wish is written."])];
+    : [el("p", { class: "hint" }, ["No draw yet. Draw the names when at least two people have joined."])];
   const players = el("p", { class: "fine" }, [
     desk.players.length
-      ? `Joined: ${desk.players.map((player) => `${player.realName}${player.hasVoted ? "" : " (has not voted)"}${player.hasWish ? "" : " (no wish yet)"}`).join(", ")}.`
+      ? `Joined: ${desk.players.map((player) => `${player.realName}${player.hasVoted ? "" : " (has not voted)"}${player.hasWish ? " (has a wish)" : " (no wish yet)"}`).join(", ")}.`
       : "Nobody has joined yet.",
   ]);
   const closeRegistration = el("button", { class: "ghost", type: "button" }, ["Everyone has registered"]);
@@ -999,7 +985,7 @@ async function renderHost() {
     try {
       const result = await api("/api/organizer/close-registration", { method: "POST", organizer: true });
       state.notice = result.themeFinalized
-        ? "Registration is closed and the theme is final. The family can write their wishes."
+        ? "Registration is closed and the theme is final. Write my wish stays on the Entrance ticket."
         : `Registration is closed. ${result.voteCount} of ${result.playerCount} have voted.`;
       render();
     } catch (error) {
@@ -1011,7 +997,7 @@ async function renderHost() {
   closeVote.addEventListener("click", async () => {
     try {
       const result = await api("/api/organizer/close-vote", { method: "POST", organizer: true });
-      state.notice = `The vote is closed with ${voteSentence(result.voteCount, result.playerCount)}. The family can write their wishes.`;
+      state.notice = `The vote is closed with ${voteSentence(result.voteCount, result.playerCount)}. Write my wish stays on the Entrance ticket.`;
       render();
     } catch (error) {
       state.notice = error.message;
@@ -1053,7 +1039,7 @@ async function renderHost() {
   publish.addEventListener("click", async () => {
     if (!state.confirmPublish) {
       state.confirmPublish = true;
-      state.notice = "Press publish once more. Wishes lock, and each person can see their own match.";
+      state.notice = "Press Publish to the family once more. Each person can then see their own match. Write my wish and the Wall stay open.";
       render();
       return;
     }
@@ -1080,11 +1066,11 @@ async function renderHost() {
       field("Link to send", link),
       el("p", { class: "fine" }, [`Gathering code: ${desk.slug}`]),
       players,
-      desk.themeFinalized ? el("p", { class: "budget-line" }, ["The theme is final. Wishes can be written."]) : null,
-      desk.registrationClosed && !desk.themeFinalized ? el("p", { class: "fine" }, [`Registration is closed. ${voteSentence(desk.voteCount, desk.players.length)}.`]) : null,
+      desk.themeFinalized ? el("p", { class: "budget-line" }, ["The theme is final. Write my wish stays on the Entrance ticket."]) : null,
+      desk.registrationClosed && !desk.themeFinalized && !desk.published ? el("p", { class: "fine" }, [`Registration is closed. ${voteSentence(desk.voteCount, desk.players.length)}.`]) : null,
       desk.published ? el("p", { class: "budget-line" }, ["This draw is published."]) : null,
       ...pairings,
-      desk.published ? null : el("p", { class: "hint" }, ["Close the vote when you are ready, even if some people have not voted. Draw the names privately pairs each person with someone else. Nobody is paired with themselves. The family sees a match only after you publish."]),
+      desk.published ? null : el("p", { class: "hint" }, ["Draw the names pairs whoever has joined. It does not wait for every vote or every wish. People can still use Write my wish and the Wall afterward. Publish to the family shows each person their own match."]),
       desk.published ? null : el("div", { class: "row" }, [
         desk.registrationClosed ? null : closeRegistration,
         desk.themeFinalized ? null : closeVote,

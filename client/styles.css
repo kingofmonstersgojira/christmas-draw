@@ -42,7 +42,7 @@ body {
   width: min(520px, 100%);
   margin: 0 auto;
   min-height: 100vh;
-  padding: calc(20px + env(safe-area-inset-top)) 16px calc(168px + env(safe-area-inset-bottom));
+  padding: calc(20px + env(safe-area-inset-top)) 16px calc(220px + env(safe-area-inset-bottom));
 }
 
 .app.is-host {
