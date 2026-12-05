@@ -17,6 +17,7 @@ const state = {
   themeFinalized: false,
   registrationClosed: false,
   leaders: [],
+  players: [],
   event: { groupName: "Secret Santa", budgetMin: 12, budgetMax: 15, currency: "$", location: "", time: "", partyTheme: "", welcome: "" },
   desk: null,
   hostStep: "home",
@@ -144,6 +145,10 @@ function paintStatus() {
       ? `${voteSentence(state.voteCount, state.playerCount)}. Leaning toward ${names.join(" and ")}.`
       : "Join, vote for a gift theme, then write your wish after the organiser closes the vote.";
   }
+  const list = statusLine.querySelector(".people");
+  if (list) {
+    list.replaceChildren(...state.players.map((player) => el("li", {}, [player.realName])));
+  }
 }
 
 async function refreshStatus() {
@@ -154,6 +159,7 @@ async function refreshStatus() {
   state.themeFinalized = data.themeFinalized;
   state.registrationClosed = data.registrationClosed;
   state.leaders = data.leaders;
+  state.players = data.players || [];
   if (data.event) state.event = data.event;
   paintStatus();
 }
@@ -442,7 +448,7 @@ async function renderTheme() {
     el("h2", {}, ["Family theme"]),
     el("div", { class: "banner" }, [el("strong", {}, [bannerText]), el("p", { class: "fine" }, [detail])]),
     el("p", { class: "hint" }, [data.choices.length
-      ? `You can only vote once. The organiser closes registration when everyone has joined. Once it is closed and every person has voted, the theme is final and the gift form opens. The organiser set the budget at ${moneyRange()}.`
+      ? `You can only vote once. The organiser can close the vote even if some people have not voted. When the vote closes, the gift form opens. The organiser set the budget at ${moneyRange()}.`
       : "No themes yet. Suggest one below, then everyone can vote on it."]),
     alertBox(state.notice),
     data.choices.length ? choices : null,
@@ -457,7 +463,7 @@ async function renderWall() {
   const notes = data.notes.length
     ? data.notes.map((note) => el("article", { class: "note" }, [
       el("p", { class: "who" }, [
-        data.published && note.realName ? `${note.realName} ` : "",
+        note.realName ? `${note.realName} ` : "",
         el("span", { class: "username" }, [`@${note.username}`]),
       ]),
       el("p", { class: "message" }, [note.message]),
@@ -467,12 +473,11 @@ async function renderWall() {
     alertBox(state.notice),
     field("What I am looking forward to", el("textarea", {
       name: "lookahead",
-      maxlength: "280",
+      maxlength: "2000",
       required: "true",
       placeholder: "Example: The quiet hour after dinner, when the plates are stacked and we play one more game on the floor.",
-      disabled: data.published ? "true" : null,
-    }, [state.me?.lookahead || ""])),
-    data.published ? null : el("button", { class: "primary", type: "submit" }, [state.me?.lookahead ? "Update my note" : "Pin it on the wall"]),
+    })),
+    el("button", { class: "primary", type: "submit" }, ["Pin it on the wall"]),
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -493,9 +498,7 @@ async function renderWall() {
   });
   return el("section", { class: "card" }, [
     el("h2", {}, ["Looking forward"]),
-    el("p", { class: "hint" }, [data.published
-      ? "Names are out beside the notes. This wall is the part of Christmas nobody has to wrap."
-      : "Write what you are looking forward to most. It can be heartwarming, a little clever, or the moment you wait for all year. Usernames show for now. Real names appear when the draw is published."]),
+    el("p", { class: "hint" }, ["Write what you are looking forward to. Add as many notes as you like. This stays open after the vote and after the names come out."]),
     ...notes,
     token() ? form : el("p", { class: "fine" }, ["Log in on Entrance ticket to add yours."]),
   ]);
@@ -542,7 +545,7 @@ async function renderRequest() {
   const form = el("form", { class: "stack" }, [
     alertBox(state.notice),
     field("What kind of idea", kind),
-    field("Your idea", el("textarea", { name: "note", maxlength: "280", required: "true", placeholder: "Example: Pineapple tarts, or one round of charades before dessert." })),
+    field("Your idea", el("textarea", { name: "note", maxlength: "2000", required: "true", placeholder: "Example: Pineapple tarts, or one round of charades before dessert." })),
     el("button", { class: "primary", type: "submit" }, ["Share it"]),
   ]);
   form.addEventListener("submit", async (event) => {
@@ -563,7 +566,7 @@ async function renderRequest() {
   });
   return el("section", { class: "card" }, [
     el("h2", {}, ["Special request"]),
-    el("p", { class: "hint" }, ["This is for the Christmas gathering, separate from the gifts. Write the food you hope shows up, a game to play, or anything you want the family to do together. Everyone can read it."]),
+    el("p", { class: "hint" }, ["This stays open for the gathering. Add as many ideas as you like: food, a game, or something to do together. Everyone can read them."]),
     ...cards,
     token() ? form : el("p", { class: "fine" }, ["Log in on Entrance ticket to add an idea."]),
   ]);
@@ -985,7 +988,7 @@ async function renderHost() {
   const link = el("input", { readonly: "true", value: familyLink(desk.slug) });
   const pairings = desk.pairings.length
     ? desk.pairings.map((pair) => el("p", { class: "pair" }, [`${pair.giver} buys for ${pair.receiver}${pair.wishText ? ` — ${pair.wishText}` : ""}`]))
-    : [el("p", { class: "hint" }, ["No shuffle yet. Shuffle after the vote is closed and every wish is written."])];
+    : [el("p", { class: "hint" }, ["No draw yet. Draw the names after the vote is closed and every wish is written."])];
   const players = el("p", { class: "fine" }, [
     desk.players.length
       ? `Joined: ${desk.players.map((player) => `${player.realName}${player.hasVoted ? "" : " (has not voted)"}${player.hasWish ? "" : " (no wish yet)"}`).join(", ")}.`
@@ -1004,11 +1007,22 @@ async function renderHost() {
       render();
     }
   });
-  const shuffle = el("button", { class: "primary", type: "button" }, ["Shuffle"]);
+  const closeVote = el("button", { class: "ghost", type: "button" }, ["Close the vote"]);
+  closeVote.addEventListener("click", async () => {
+    try {
+      const result = await api("/api/organizer/close-vote", { method: "POST", organizer: true });
+      state.notice = `The vote is closed with ${voteSentence(result.voteCount, result.playerCount)}. The family can write their wishes.`;
+      render();
+    } catch (error) {
+      state.notice = error.message;
+      render();
+    }
+  });
+  const shuffle = el("button", { class: "primary", type: "button" }, ["Draw the names"]);
   shuffle.addEventListener("click", async () => {
     try {
       await api("/api/organizer/shuffle", { method: "POST", organizer: true });
-      state.notice = "A private shuffle is ready. Publish when it looks right.";
+      state.notice = "The names are drawn privately. Publish when the pairs look right. The family cannot see them yet.";
       render();
     } catch (error) {
       state.notice = error.message;
@@ -1070,7 +1084,13 @@ async function renderHost() {
       desk.registrationClosed && !desk.themeFinalized ? el("p", { class: "fine" }, [`Registration is closed. ${voteSentence(desk.voteCount, desk.players.length)}.`]) : null,
       desk.published ? el("p", { class: "budget-line" }, ["This draw is published."]) : null,
       ...pairings,
-      desk.published ? null : el("div", { class: "row" }, [desk.registrationClosed ? null : closeRegistration, shuffle, publish]),
+      desk.published ? null : el("p", { class: "hint" }, ["Close the vote when you are ready, even if some people have not voted. Draw the names privately pairs each person with someone else. Nobody is paired with themselves. The family sees a match only after you publish."]),
+      desk.published ? null : el("div", { class: "row" }, [
+        desk.registrationClosed ? null : closeRegistration,
+        desk.themeFinalized ? null : closeVote,
+        shuffle,
+        publish,
+      ]),
       fresh,
     ]),
     el("section", { class: "card" }, [

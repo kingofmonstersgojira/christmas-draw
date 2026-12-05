@@ -106,6 +106,13 @@ export function openDatabase(root) {
 
 function migrateGroups(db) {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS wall_notes (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS groups (
       id INTEGER PRIMARY KEY,
       slug TEXT NOT NULL UNIQUE,

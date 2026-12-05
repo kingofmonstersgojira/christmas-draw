@@ -372,6 +372,9 @@ function statePayload(group) {
     voteCount: totalVotes,
     event: publicEvent(group),
     leaders: leaders.map((leader) => ({ label: leader.label, votes: leader.votes })),
+    players: db.prepare(
+      "SELECT real_name FROM users WHERE group_id = ? ORDER BY created_at, id",
+    ).all(group.id).map((user) => ({ realName: user.real_name })),
   };
 }
 
@@ -635,27 +638,32 @@ app.post("/api/themes/vote", loadGroup, requireUser, (req, res) => {
 
 app.get("/api/wall", loadGroup, (req, res) => {
   const published = isPublished(db, req.group.id);
-  const rows = db.prepare(`
-    SELECT username, real_name, lookahead
+  const older = db.prepare(`
+    SELECT username, real_name, lookahead AS message, created_at
     FROM users
     WHERE group_id = ? AND trim(lookahead) <> ''
-    ORDER BY created_at, id
   `).all(req.group.id);
+  const newer = db.prepare(`
+    SELECT u.username, u.real_name, n.message, n.created_at
+    FROM wall_notes n
+    JOIN users u ON u.id = n.user_id
+    WHERE u.group_id = ?
+  `).all(req.group.id);
+  const notes = [...older, ...newer].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.username.localeCompare(b.username));
   res.json({
     published,
-    notes: rows.map((row) => ({
+    notes: notes.map((row) => ({
       username: row.username,
-      realName: published ? row.real_name : null,
-      message: row.lookahead,
+      realName: row.real_name,
+      message: row.message,
     })),
   });
 });
 
 app.put("/api/wall/mine", loadGroup, requireUser, (req, res) => {
-  if (isPublished(db, req.group.id)) return fail(res, 403, "The draw is published, so the wall is locked.");
-  const lookahead = cleanText(req.body?.lookahead, { min: 2, max: 280, label: "Wall note" });
+  const lookahead = cleanText(req.body?.lookahead, { min: 2, max: 2000, label: "Wall note" });
   if (lookahead.error) return fail(res, 400, lookahead.error);
-  db.prepare("UPDATE users SET lookahead = ? WHERE id = ?").run(lookahead.text, req.user.id);
+  db.prepare("INSERT INTO wall_notes (user_id, message) VALUES (?, ?)").run(req.user.id, lookahead.text);
   const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
   return res.json({ user: publicProfile(user) });
 });
@@ -783,6 +791,31 @@ app.put("/api/organizer/event", loadGroup, requireOrganizer, (req, res) => {
   return res.json({ event: publicEvent(group) });
 });
 
+app.post("/api/organizer/close-vote", loadGroup, requireOrganizer, (req, res) => {
+  if (isPublished(db, req.group.id)) return fail(res, 403, "The draw is already published.");
+  if (!themeIsFinal(req.group.id)) {
+    const votes = db.prepare(`
+      SELECT COUNT(*) AS n FROM theme_votes v
+      JOIN users u ON u.id = v.user_id
+      WHERE u.group_id = ?
+    `).get(req.group.id).n;
+    if (votes < 1) return fail(res, 400, "Nobody has voted yet.");
+    db.prepare("UPDATE group_draw SET theme_finalized = 1 WHERE group_id = ?").run(req.group.id);
+  }
+  const players = playerCount(req.group.id);
+  const votes = db.prepare(`
+    SELECT COUNT(*) AS n FROM theme_votes v
+    JOIN users u ON u.id = v.user_id
+    WHERE u.group_id = ?
+  `).get(req.group.id).n;
+  return res.json({
+    registrationClosed: registrationClosed(req.group.id),
+    themeFinalized: true,
+    playerCount: players,
+    voteCount: votes,
+  });
+});
+
 app.post("/api/organizer/close-registration", loadGroup, requireOrganizer, (req, res) => {
   if (isPublished(db, req.group.id)) return fail(res, 403, "The draw is already published.");
   const players = playerCount(req.group.id);
@@ -824,10 +857,8 @@ app.get("/api/ideas", loadGroup, (req, res) => {
 app.post("/api/ideas", loadGroup, requireUser, (req, res) => {
   const kind = String(req.body?.kind || "");
   if (!IDEA_KINDS[kind]) return fail(res, 400, "Pick food, a game, or something to do.");
-  const note = cleanText(req.body?.note, { min: 2, max: 280, label: "Idea" });
+  const note = cleanText(req.body?.note, { min: 2, max: 2000, label: "Idea" });
   if (note.error) return fail(res, 400, note.error);
-  const count = db.prepare("SELECT COUNT(*) AS n FROM celebration_ideas WHERE user_id = ?").get(req.user.id).n;
-  if (count >= 8) return fail(res, 400, "You already shared plenty. Leave a little room for the others.");
   const info = db.prepare(`
     INSERT INTO celebration_ideas (user_id, real_name, kind, note)
     VALUES (?, ?, ?, ?)

@@ -113,6 +113,16 @@ body {
   font-weight: 700;
 }
 
+.people {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  color: #241c16;
+  font-weight: 800;
+}
+
+.people li + li { margin-top: 2px; }
+
 .card {
   scroll-margin-top: 12px;
   scroll-margin-bottom: calc(120px + env(safe-area-inset-bottom));
